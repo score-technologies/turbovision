@@ -548,6 +548,23 @@ HARDCODED_BLACKLIST_HOTKEYS: set[str] = {
     "5ETmzgK3razdffc7u7egjijQbBdodrErkzqqX7xyAq44zksM",
     "5HoyonQEX3RnoCGTijGMRzq6miXPTQWpufrvxEa1PjxLbRBM",
     "5D2dxEMjytyQGNPW2KJXb6FJyX7djNUQQSkFenAGctGzGiJv",
+    "5HMdRLkd7sHzxssjySTbgpiNcQo7dEdQQ7NjX1Nq23XYT1YK",
+    "5ECobJjzT6pDEDwWx3kmhbuVgmPgNUzUjWHGecbetmdmwHin",
+    "5C8Xcxy5fKgPSBHKbg5NPHwAH9pmgGnedappb1RgzXjRkMbB",
+    "5EZMPQ8gL2N72eVj56JtmPQ4UEWya5sWFd2KipstsoxPGgkx",
+    "5GE4oTNzDxVWqgiZjBrvSHjBKtoYq1HgU3nUkPQzC6pVmm5n",
+    "5Dkwi349BTtrFyAKAtYaEqDCJY6e1kKPEmivwSxXaAcoumEm",
+    "5EsgfPnzJ3gKJK1XSs7UX2RiVrRYepa9VxZ82bfmY2DkWPPB",
+    "5ERSoM19TBK3YQGyy132pfvUoztSn7ZYduSNYhKa5Hc5ygpx",
+    "5Fpbh1fjjYHjNizuZmtQHfB541jeHehAzhAWGq1zGEnBr4Wm",
+    "5DxvMCxAcfnpgDdbGGfTRDyf3NY2uvwCo9NVjgruvwZdoufQ",
+    "5CaXeiFdTeXjbCjkhceUpJLzqMv7bHNbDyfmnHJJPcKopiUM",
+    "5H6fHYXCwKuogo6SheJS476yke96oYo6HTy3KAJ77shm9Ub4",
+    "5CJGx2M5oqkZoGdCSHdWainZGzC59WNfjM8fR8WktM5jwRDp",
+    "5GLRVLrcVvKYiywiBVPgPv2p9LEoieCxNts6etR4vUrapFep",
+    "5F9BgrxMCx34727X6me1YoKdVYGe8MCmaJZQcDBT9UkBSwfF",
+    "5C4hyzoUe23JnTxmknDwnNfd2do3UXxThvgezVhJNyy7aFQv",
+    "5C4hwnD4adH5YHtA18jxBtrLgsbXC6jALSJhwDu1R2WHoGmb",
 }
 
 REGISTRY_BYPASS_UIDS = {6}
