@@ -23,6 +23,7 @@ from scorevision.spotcheck.orchestrator.job_executor import (
 )
 from scorevision.spotcheck.orchestrator.job_factory import (
     build_checker_job,
+    build_checker_payload_configmap,
     build_miner_job,
     build_miner_network_policy,
     build_miner_service,
@@ -91,7 +92,14 @@ async def run(cfg: SpotcheckConfig) -> None:
             )
             continue
 
-        await _run_single_spotcheck(cfg, batch_api, core_api, target)
+        try:
+            await _run_single_spotcheck(cfg, batch_api, core_api, target)
+        except Exception as exc:
+            logger.error(
+                "Unhandled spotcheck error for %s (keeping queued): %s",
+                target["miner_hotkey"][:16],
+                exc,
+            )
         delete_gpu_nodes(core_api)
 
     logger.info("Spotcheck batch complete")
@@ -295,6 +303,10 @@ async def _run_single_spotcheck(
         return
 
 
+INLINE_ENV_PAYLOAD_LIMIT_BYTES = 32_768
+HARD_ENV_PAYLOAD_LIMIT_BYTES = 64_000
+
+
 async def _attempt_spotcheck(
     cfg: SpotcheckConfig,
     batch_api: k8s.BatchV1Api,
@@ -312,6 +324,11 @@ async def _attempt_spotcheck(
     except ValueError:
         return "video_url_rejected"
 
+    networking_api = getattr(core_api, "networking_api", None)
+    if cfg.enable_network_policy and networking_api is None:
+        logger.error("NetworkPolicy enabled but networking_api unavailable — failing closed")
+        return "infrastructure_failure"
+
     miner_job = build_miner_job(
         cfg,
         spotcheck_id=spotcheck_id,
@@ -328,6 +345,32 @@ async def _attempt_spotcheck(
     orig_preds_json = (
         json.dumps(raw_orig_preds, separators=(",", ":")) if raw_orig_preds is not None else ""
     )
+    raw_pillar_weights = target.get("pillar_weights")
+    pillar_weights_json = (
+        json.dumps(raw_pillar_weights, separators=(",", ":"))
+        if raw_pillar_weights is not None
+        else ""
+    )
+
+    payload_bytes = len(ground_truth_json.encode()) + len(orig_preds_json.encode())
+    payload_configmap = None
+    payload_configmap_name = ""
+    if payload_bytes > INLINE_ENV_PAYLOAD_LIMIT_BYTES:
+        if hasattr(core_api, "create_namespaced_config_map"):
+            payload_configmap = build_checker_payload_configmap(
+                cfg,
+                spotcheck_id=spotcheck_id,
+                ground_truth_json=ground_truth_json,
+                original_predictions_json=orig_preds_json,
+            )
+            payload_configmap_name = payload_configmap.metadata.name
+        elif payload_bytes > HARD_ENV_PAYLOAD_LIMIT_BYTES:
+            logger.error(
+                "Checker payload (%d bytes) exceeds safe env limit and ConfigMap API unavailable",
+                payload_bytes,
+            )
+            return "infrastructure_failure"
+
     checker_job = build_checker_job(
         cfg,
         spotcheck_id=spotcheck_id,
@@ -338,19 +381,38 @@ async def _attempt_spotcheck(
         miner_hotkey=target["miner_hotkey"],
         groundtruth_type=str(target.get("groundtruth_type") or ""),
         original_predictions_json=orig_preds_json,
+        pillar_weights_json=pillar_weights_json,
+        payload_configmap_name=payload_configmap_name,
     )
 
     miner_job_name = miner_job.metadata.name
     service_name = service.metadata.name
     policy_name = network_policy.metadata.name if network_policy is not None else None
     checker_job_name = None
-    networking_api = getattr(core_api, "networking_api", None)
     policy_created = False
+    configmap_created = False
 
     try:
-        if network_policy is not None and networking_api is not None:
-            networking_api.create_namespaced_network_policy(cfg.namespace, network_policy)
-            policy_created = True
+        if network_policy is not None:
+            try:
+                networking_api.create_namespaced_network_policy(cfg.namespace, network_policy)
+                policy_created = True
+            except Exception as exc:
+                logger.error("Failed to create NetworkPolicy %s: %s", policy_name, exc)
+                return "infrastructure_failure"
+
+        if payload_configmap is not None:
+            try:
+                core_api.create_namespaced_config_map(cfg.namespace, payload_configmap)
+                configmap_created = True
+            except Exception as exc:
+                logger.error(
+                    "Failed to create payload ConfigMap %s: %s",
+                    payload_configmap_name,
+                    exc,
+                )
+                return "infrastructure_failure"
+
         create_miner_job(batch_api, miner_job)
         create_miner_service(core_api, service)
 
@@ -377,7 +439,23 @@ async def _attempt_spotcheck(
     finally:
         if checker_job_name:
             cleanup_job(batch_api, checker_job_name, cfg.namespace)
-        cleanup_miner(batch_api, core_api, miner_job_name, service_name, cfg.namespace)
+        cleanup_miner(
+            batch_api,
+            core_api,
+            miner_job_name,
+            service_name,
+            cfg.namespace,
+            spotcheck_id=spotcheck_id,
+        )
+        if configmap_created and payload_configmap_name:
+            try:
+                core_api.delete_namespaced_config_map(payload_configmap_name, cfg.namespace)
+            except Exception:
+                logger.warning(
+                    "Failed to delete payload ConfigMap %s in namespace %s",
+                    payload_configmap_name,
+                    cfg.namespace,
+                )
         if policy_created and policy_name and networking_api is not None:
             try:
                 networking_api.delete_namespaced_network_policy(policy_name, cfg.namespace)
@@ -437,7 +515,10 @@ def _is_gpu_preemption(core_api: k8s.CoreV1Api, reason: str) -> bool:
 
 def _failure_reason(status: str, result: dict | None) -> str:
     if result and result.get("reason"):
-        return f"spotcheck_{result['reason']}"
+        reason = str(result["reason"])
+        if reason in INFRASTRUCTURE_REASONS:
+            return reason
+        return f"spotcheck_{reason}"
     if status == "Timeout":
         return "spotcheck_job_timeout"
     return "spotcheck_failed"

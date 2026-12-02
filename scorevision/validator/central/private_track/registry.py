@@ -68,6 +68,48 @@ def _pick_latest_private_commit_for_element(
     return best_block, best_obj
 
 
+def _pick_earliest_private_commit_block_for_element(
+    commitments: list[tuple[int, str]],
+    wanted_element_id: str | None,
+    *,
+    min_block: int,
+) -> int | None:
+    wanted = str(wanted_element_id).strip() if wanted_element_id is not None else None
+    earliest_block: int | None = None
+
+    for block, data in commitments:
+        try:
+            block_i = int(block)
+        except Exception:
+            continue
+        if block_i < min_block:
+            continue
+        try:
+            obj = json.loads(data)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("track") != "private":
+            continue
+        if obj.get("role") not in (None, "miner"):
+            continue
+        committed_element_id = obj.get("element_id")
+        committed_element_id = (
+            str(committed_element_id).strip()
+            if committed_element_id is not None
+            else None
+        )
+        if wanted is not None and committed_element_id != wanted:
+            continue
+        if not is_valid_image_digest(obj.get("image_digest")):
+            continue
+        if earliest_block is None or block_i < earliest_block:
+            earliest_block = block_i
+
+    return earliest_block
+
+
 def _has_challenge_axon(axon) -> bool:
     return bool(axon.ip and axon.port)
 
@@ -78,6 +120,7 @@ async def get_valid_private_commitments(
     blacklist: set[str],
     element_id: str | None = None,
     inactive_miner_tuples: set[InactiveMinerTuple] | None = None,
+    out_first_commit_blocks: dict[str, int] | None = None,
 ) -> dict[str, tuple[int, dict]]:
     settings = get_settings()
     netuid = settings.SCOREVISION_NETUID
@@ -112,7 +155,8 @@ async def get_valid_private_commitments(
                 element_id,
             )
             continue
-        if block < int(metagraph.block_at_registration[uid]):
+        reg_block = int(metagraph.block_at_registration[uid])
+        if block < reg_block:
             logger.info(
                 "Private registry ignored hotkey=%s element_id=%s: commitment predates registration",
                 hotkey,
@@ -134,6 +178,15 @@ async def get_valid_private_commitments(
             continue
 
         valid[hotkey] = (block, obj)
+        if out_first_commit_blocks is not None:
+            earliest_blk = _pick_earliest_private_commit_block_for_element(
+                commitment,
+                element_id,
+                min_block=reg_block,
+            )
+            out_first_commit_blocks[hotkey] = (
+                int(earliest_blk) if earliest_blk is not None else int(block)
+            )
 
     return valid
 

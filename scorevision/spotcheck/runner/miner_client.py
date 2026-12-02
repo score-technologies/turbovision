@@ -4,16 +4,24 @@ import time
 
 import httpx
 
-from scorevision.utils.request_signing import build_signed_headers
+from scorevision.utils.request_signing import build_fiber_signed_headers
 from scorevision.utils.schemas import ChallengeRequest, ChallengeResponse
 
 READINESS_TIMEOUT_S = 300
 READINESS_POLL_S = 3
 LARGE_RESPONSE_BYTES = 1_000_000
+AUTH_REJECTED_STATUS_CODES = frozenset({401, 403, 422})
 
 
 class ResponseTooLargeError(Exception):
     pass
+
+
+class MinerAuthRejectedError(Exception):
+    def __init__(self, status_code: int, detail: str = "") -> None:
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(f"miner rejected request auth/schema with HTTP {status_code}: {detail}")
 
 
 async def _post_with_size_limit(
@@ -70,22 +78,31 @@ async def wait_for_ready(miner_url: str) -> bool:
 
 async def send_challenge(
     challenge_id: str,
-    video_url: str,
+    video_url: str | None,
     timeout_s: float,
     miner_url: str,
     miner_hotkey: str = "",
     keypair=None,
+    image_url: str | None = None,
 ) -> tuple[ChallengeResponse | None, float, bool]:
-    request = ChallengeRequest(challenge_id=challenge_id, video_url=video_url)
-    excluded_fields = {"image_url"} if request.image_url is None else set()
+    request = ChallengeRequest(
+        challenge_id=challenge_id,
+        video_url=video_url,
+        image_url=image_url,
+    )
+    excluded_fields: set[str] = set()
+    if request.image_url is None:
+        excluded_fields.add("image_url")
+    if request.video_url is None:
+        excluded_fields.add("video_url")
     payload_bytes = request.model_dump_json(exclude=excluded_fields).encode()
     start = time.perf_counter()
 
     if keypair is not None:
-        headers = build_signed_headers(
+        headers = build_fiber_signed_headers(
             keypair,
             payload_bytes,
-            miner_hotkey=miner_hotkey or None,
+            miner_hotkey=miner_hotkey,
         )
     else:
         headers = {}
@@ -107,11 +124,16 @@ async def send_challenge(
                 timeout=timeout_s,
             )
             elapsed = time.perf_counter() - start
+            if response.status_code in AUTH_REJECTED_STATUS_CODES:
+                raise MinerAuthRejectedError(response.status_code, response.text[:200])
             response.raise_for_status()
             return ChallengeResponse(**response.json()), elapsed, False
 
     except (asyncio.TimeoutError, httpx.TimeoutException):
         return None, time.perf_counter() - start, True
+
+    except MinerAuthRejectedError:
+        raise
 
     except ResponseTooLargeError:
         print(

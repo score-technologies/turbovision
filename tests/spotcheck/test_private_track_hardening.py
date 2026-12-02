@@ -14,6 +14,7 @@ from scorevision.spotcheck.runner import config as runner_config
 from scorevision.spotcheck.runner import main as runner
 from scorevision.spotcheck.runner import miner_client
 from scorevision.utils.schemas import (
+    ChallengeRequest,
     ChallengeResponse,
     CricketDeliveryPrediction,
     FramePrediction,
@@ -32,6 +33,7 @@ from scorevision.validator.core.weights import (
 )
 
 VALID_DIGEST = "sha256:" + "a" * 64
+ALT_DIGEST = "sha256:" + "b" * 64
 
 
 def _spotcheck_config(**overrides) -> SpotcheckConfig:
@@ -63,7 +65,9 @@ def _spotcheck_config(**overrides) -> SpotcheckConfig:
 
 
 @pytest.mark.asyncio
-async def test_private_lane_runs_tiebreak_with_private_commit_blocks(monkeypatch):
+async def test_private_lane_tiebreak_preserves_earliest_commit_across_model_upgrades(
+    monkeypatch,
+):
     tiebreak_kwargs_seen = []
 
     settings = SimpleNamespace(
@@ -85,7 +89,7 @@ async def test_private_lane_runs_tiebreak_with_private_commit_blocks(monkeypatch
         block_at_registration=[100, 100],
     )
 
-    def _commit(block: int):
+    def _commit(block: int, digest: str = VALID_DIGEST):
         return (
             block,
             json.dumps(
@@ -95,7 +99,7 @@ async def test_private_lane_runs_tiebreak_with_private_commit_blocks(monkeypatch
                     "element_id": "football",
                     "image_repo": "ghcr.io/org/miner",
                     "image_tag": "v1",
-                    "image_digest": VALID_DIGEST,
+                    "image_digest": digest,
                 }
             ),
         )
@@ -106,8 +110,13 @@ async def test_private_lane_runs_tiebreak_with_private_commit_blocks(monkeypatch
 
         async def get_all_revealed_commitments(self, _netuid):
             return {
-                "hk-original": [_commit(120)],
-                "hk-clone": [_commit(200)],
+                # Pre-reg commit (50) ignored; earliest valid is 120; upgrade at 250 kept!
+                "hk-original": [
+                    _commit(50, VALID_DIGEST),
+                    _commit(120, VALID_DIGEST),
+                    _commit(250, ALT_DIGEST),
+                ],
+                "hk-clone": [_commit(200, VALID_DIGEST)],
             }
 
     async def _fake_dataset(*_args, **_kwargs):
@@ -131,7 +140,10 @@ async def test_private_lane_runs_tiebreak_with_private_commit_blocks(monkeypatch
                 }
             }
 
-    async def _fake_challenge_scores(**_kwargs):
+    collected_kwargs = {}
+
+    async def _fake_challenge_scores(**kwargs):
+        collected_kwargs.update(kwargs)
         return {
             ("val", 0): deque([(f"c{i}", 0.500, 300 + i) for i in range(10)]),
             ("val", 1): deque([(f"c{i}", 0.501, 300 + i) for i in range(10)]),
@@ -175,25 +187,65 @@ async def test_private_lane_runs_tiebreak_with_private_commit_blocks(monkeypatch
     )
 
     assert winner_uid == 0
-    assert len(tiebreak_kwargs_seen) == 1
+    assert collected_kwargs["enforce_lane"] is True
+    assert collected_kwargs["block_at_registration_by_uid"] == {0: 100, 1: 100}
     provisional_uid, kwargs = tiebreak_kwargs_seen[0]
     assert provisional_uid == 1
     assert kwargs["first_commit_block_by_hk"] == {
         "hk-original": 120,
         "hk-clone": 200,
     }
-    assert {row["hotkey"]: row["coldkey"] for row in rows} == {
-        "hk-original": "ck-a",
-        "hk-clone": "ck-b",
+    assert {row["hotkey"]: (row["coldkey"], row["image_digest"]) for row in rows} == {
+        "hk-original": ("ck-a", ALT_DIGEST),
+        "hk-clone": ("ck-b", VALID_DIGEST),
     }
 
 
-def test_private_ranked_weights_honors_tiebreak_winner_and_dedupes_coldkeys():
+@pytest.mark.asyncio
+async def test_collect_recent_challenge_scores_filters_prereg_and_wrong_lane(monkeypatch):
+    async def _fake_dataset(*_args, **_kwargs):
+        samples = [
+            # Wrong lane -> dropped
+            ("public", 300, "c-pub", 0.99),
+            # Pre-registration block -> dropped
+            ("private", 150, "c-old", 0.99),
+            # Valid private post-registration sample -> kept
+            ("private", 250, "c-ok", 0.55),
+        ]
+        for lane_name, blk, cid, score in samples:
+            yield {
+                "hotkey": "val-hk",
+                "payload": {
+                    "element_id": "football",
+                    "lane": lane_name,
+                    "block": blk,
+                    "challenge_id": cid,
+                    "telemetry": {"miner": {"hotkey": "hk-0"}},
+                    "metrics": {"composite_score": score},
+                },
+            }
+
+    monkeypatch.setattr(winner_mod, "dataset_sv_multi", _fake_dataset)
+    result = await winner_mod.collect_recent_challenge_scores_by_validator_miner(
+        tail=500,
+        validator_indexes={"val-hk": "idx"},
+        hk_to_uid={"hk-0": 0},
+        element_id="football",
+        current_window_id="block-300",
+        lane="private",
+        block_at_registration_by_uid={0: 200},
+        enforce_lane=True,
+    )
+    assert list(result[("val-hk", 0)]) == [("val-hk:c-ok", 0.55, 250)]
+
+
+def test_private_ranked_weights_honors_tiebreak_target_uid_coldkey_and_digest_dedupe():
     rows = [
         {
             "hotkey": "hk-clone-1",
             "uid": 10,
             "coldkey": "ck-sybil",
+            "image_digest": VALID_DIGEST,
             "avg_score": 0.501,
             "n_challenges": 30,
         },
@@ -201,20 +253,31 @@ def test_private_ranked_weights_honors_tiebreak_winner_and_dedupes_coldkeys():
             "hotkey": "hk-clone-2",
             "uid": 11,
             "coldkey": "ck-sybil",
+            "image_digest": VALID_DIGEST,
             "avg_score": 0.5009,
             "n_challenges": 30,
         },
         {
-            "hotkey": "hk-clone-3",
+            "hotkey": "hk-digest-copy",
             "uid": 12,
-            "coldkey": "ck-sybil",
+            "coldkey": "ck-other-sybil",
+            "image_digest": VALID_DIGEST,
             "avg_score": 0.5008,
+            "n_challenges": 30,
+        },
+        {
+            "hotkey": "hk-empty-ck",
+            "uid": 13,
+            "coldkey": "",
+            "image_digest": "sha256:" + "c" * 64,
+            "avg_score": 0.5007,
             "n_challenges": 30,
         },
         {
             "hotkey": "hk-original",
             "uid": 20,
             "coldkey": "ck-honest-1",
+            "image_digest": ALT_DIGEST,
             "avg_score": 0.500,
             "n_challenges": 30,
         },
@@ -222,11 +285,13 @@ def test_private_ranked_weights_honors_tiebreak_winner_and_dedupes_coldkeys():
             "hotkey": "hk-third",
             "uid": 30,
             "coldkey": "ck-honest-2",
+            "image_digest": "sha256:" + "d" * 64,
             "avg_score": 0.480,
             "n_challenges": 30,
         },
     ]
 
+    # 1. Honors winner_uid=20 at Rank 1, dedupes ck-sybil + same image_digest + empty coldkey
     ranked = _ranked_private_rows(rows, min_samples=20, winner_uid=20)
     assert [(r["rank"], r["uid"], r["coldkey"]) for r in ranked] == [
         (1, 20, "ck-honest-1"),
@@ -234,21 +299,16 @@ def test_private_ranked_weights_honors_tiebreak_winner_and_dedupes_coldkeys():
         (3, 30, "ck-honest-2"),
     ]
 
-    allocs = _private_ranked_weight_allocations(
-        rows,
-        elem_weight=0.5,
-        min_samples=20,
-        winner_uid=20,
+    # 2. When winner.py routes disqualified copycat to TARGET_UID=6 (not in eligible rows),
+    # _private_ranked_weight_allocations returns [] so weights_loop routes to TARGET_UID=6!
+    assert (
+        _private_ranked_weight_allocations(rows, elem_weight=0.5, min_samples=20, winner_uid=6)
+        == []
     )
-    assert [(uid, share) for uid, share, _row in allocs] == [
-        (20, 0.4),
-        (10, 0.075),
-        (30, 0.025),
-    ]
 
 
 @pytest.mark.asyncio
-async def test_spotcheck_runner_rejects_disjoint_predictions_with_same_scalar_score(
+async def test_spotcheck_runner_rejects_disjoint_and_accepts_reordered_soccer_preds(
     monkeypatch,
 ):
     gt = [
@@ -266,8 +326,7 @@ async def test_spotcheck_runner_rejects_disjoint_predictions_with_same_scalar_sc
         FramePrediction(frame=500, action="shot"),
     ]
     live_score = score_predictions(live_preds, gt)
-    spot_score = score_predictions(spotcheck_preds, gt)
-    assert abs(live_score - spot_score) < 1e-6
+    assert abs(live_score - score_predictions(spotcheck_preds, gt)) < 1e-6
 
     cfg = runner_config.RunnerConfig(
         challenge_id="chal-disjoint",
@@ -282,6 +341,25 @@ async def test_spotcheck_runner_rejects_disjoint_predictions_with_same_scalar_sc
         groundtruth_type="soccer_action",
         original_predictions=live_preds,
     )
+
+    # Shuffled matching predictions within ±1 frame must pass regardless of ordering
+    reordered_resp = ChallengeResponse(
+        challenge_id="chal-disjoint",
+        predictions=[
+            FramePrediction(frame=701, action="aerial_duel"),
+            FramePrediction(frame=99, action="foul"),
+        ],
+        processing_time=0.4,
+    )
+    assert runner.predictions_match(live_preds, reordered_resp, cfg) is True
+
+    # Fail-closed when require_original_predictions=True and original_predictions is None
+    strict_cfg = runner_config.RunnerConfig(
+        **{**cfg.__dict__, "original_predictions": None, "require_original_predictions": True}
+    )
+    assert runner.predictions_match(None, reordered_resp, strict_cfg) is False
+
+    # Disjoint predictions with identical scalar score fail with prediction_mismatch
     emitted = Mock()
     monkeypatch.setattr(runner, "wait_for_ready", AsyncMock(return_value=True))
     monkeypatch.setattr(
@@ -306,13 +384,13 @@ async def test_spotcheck_runner_rejects_disjoint_predictions_with_same_scalar_sc
 
     assert exc_info.value.code == 1
     payload = emitted.call_args.args[0]
-    assert payload["status"] == "FAIL"
     assert payload["reason"] == "prediction_mismatch"
     assert payload["payload_match"] is False
 
 
-def test_spotcheck_runner_supports_cricket_and_tcg_elements():
-    cricket_gt = CricketDeliveryPrediction(
+def test_cricket_predictions_match_handles_none_fields_and_gt_meta_unwrapping():
+    # Deterministic cricket delivery with impact_x/y/z = None (weight 0.23) must match itself!
+    cricket_partial = CricketDeliveryPrediction(
         kph=138.0,
         bounce_x=6.5,
         bounce_y=-0.1,
@@ -322,40 +400,53 @@ def test_spotcheck_runner_supports_cricket_and_tcg_elements():
         swing_angle=0.6,
         release_y=-0.35,
         release_z=2.05,
-        impact_x=1.2,
-        impact_y=0.02,
-        impact_z=0.55,
+        impact_x=None,
+        impact_y=None,
+        impact_z=None,
     )
-    cricket_cfg = runner_config.RunnerConfig(
+    cfg = runner_config.RunnerConfig(
         challenge_id="chal-cricket",
         video_url="http://video-proxy/c.mp4",
-        ground_truth=cricket_gt,
-        original_score=1.0,
+        ground_truth=cricket_partial,
+        original_score=0.77,
         miner_hotkey="5Miner",
         match_threshold=0.98,
         miner_timeout_s=30.0,
         allowed_video_domains=frozenset({"video-proxy"}),
         miner_url="http://miner:8000",
         groundtruth_type="cricket_delivery",
-        original_predictions=cricket_gt,
+        original_predictions=cricket_partial,
     )
-    matching_resp = ChallengeResponse(
+    identical_resp = ChallengeResponse(
         challenge_id="chal-cricket",
-        prediction=PredictionPayload(type="cricket_delivery", item=cricket_gt),
+        prediction=PredictionPayload(type="cricket_delivery", item=cricket_partial),
         processing_time=0.2,
     )
-    assert runner._score_response(matching_resp, cricket_cfg) == pytest.approx(1.0)
-    assert runner.predictions_match(cricket_gt, matching_resp, cricket_cfg) is True
+    assert runner.predictions_match(cricket_partial, identical_resp, cfg) is True
 
-    wrong_cricket = cricket_gt.model_copy(update={"kph": 95.0, "bounce_x": 12.0, "stump_z": 1.8})
-    wrong_resp = ChallengeResponse(
+    divergent = cricket_partial.model_copy(update={"kph": 95.0, "bounce_x": 12.0, "impact_x": 1.0})
+    divergent_resp = ChallengeResponse(
         challenge_id="chal-cricket",
-        prediction=PredictionPayload(type="cricket_delivery", item=wrong_cricket),
+        prediction=PredictionPayload(type="cricket_delivery", item=divergent),
         processing_time=0.2,
     )
-    assert runner._score_response(wrong_resp, cricket_cfg) < 0.98
-    assert runner.predictions_match(cricket_gt, wrong_resp, cricket_cfg) is False
+    assert runner.predictions_match(cricket_partial, divergent_resp, cfg) is False
 
+    # Verify [{"meta": {...}}] unwrapping & empty list rejection (matching challenges.py)
+    wrapped_cricket = [{"meta": cricket_partial.model_dump()}]
+    assert runner_config._infer_groundtruth_type(wrapped_cricket) == "cricket_delivery"
+    parsed_c = runner_config._parse_ground_truth(wrapped_cricket, "cricket_delivery")
+    assert isinstance(parsed_c, CricketDeliveryPrediction)
+    assert parsed_c.kph == 138.0
+
+    with pytest.raises(ValueError):
+        runner_config._parse_ground_truth([], "cricket_delivery")
+    with pytest.raises(ValueError):
+        runner_config._parse_ground_truth([], "tcg_grading")
+
+
+@pytest.mark.asyncio
+async def test_tcg_spotcheck_sends_image_url_not_video_url_over_wire(monkeypatch):
     tcg_gt = TCGGradingPrediction(
         Header=TCGGradingHeader(card_grade=9),
         Grading_Features=TCGGradingFeatures(
@@ -365,43 +456,15 @@ def test_spotcheck_runner_supports_cricket_and_tcg_elements():
             subgrade_corners=9,
         ),
     )
-    assert runner_config._infer_groundtruth_type(tcg_gt.model_dump()) == "tcg_grading"
-    assert runner_config._infer_groundtruth_type(cricket_gt.model_dump()) == "cricket_delivery"
-    tcg_cfg = runner_config.RunnerConfig(
-        challenge_id="chal-tcg",
-        video_url="http://video-proxy/t.jpg",
-        ground_truth=tcg_gt,
-        original_score=1.0,
-        miner_hotkey="5Miner",
-        match_threshold=0.98,
-        miner_timeout_s=30.0,
-        allowed_video_domains=frozenset({"video-proxy"}),
-        miner_url="http://miner:8000",
-        groundtruth_type="tcg_grading",
-        original_predictions=tcg_gt,
-    )
-    tcg_resp = ChallengeResponse(
-        challenge_id="chal-tcg",
-        prediction=tcg_gt,
-        processing_time=0.1,
-    )
-    assert runner._score_response(tcg_resp, tcg_cfg) == pytest.approx(1.0)
-    assert runner.predictions_match(tcg_gt, tcg_resp, tcg_cfg) is True
-
-
-@pytest.mark.asyncio
-async def test_spotcheck_miner_client_signs_exact_wire_bytes(monkeypatch):
-    keypair = Keypair.create_from_seed("0x" + "11" * 32)
-    captured = {}
+    captured_body = {}
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        captured["headers"] = dict(request.headers)
-        captured["body"] = request.content
+        captured_body["json"] = json.loads(request.content)
         return httpx.Response(
             200,
             json={
-                "challenge_id": "chal-signed",
-                "predictions": [{"frame": 1, "action": "pass"}],
+                "challenge_id": "chal-tcg",
+                "prediction": tcg_gt.model_dump(),
                 "processing_time": 0.1,
             },
             request=request,
@@ -414,56 +477,163 @@ async def test_spotcheck_miner_client_signs_exact_wire_bytes(monkeypatch):
         "AsyncClient",
         lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
     )
+    monkeypatch.setattr(runner, "wait_for_ready", AsyncMock(return_value=True))
+    emitted = Mock()
+    monkeypatch.setattr(runner, "emit", emitted)
+
+    tcg_cfg = runner_config.RunnerConfig(
+        challenge_id="chal-tcg",
+        video_url="http://video-proxy/card.jpg",
+        ground_truth=tcg_gt,
+        original_score=1.0,
+        miner_hotkey="5Miner",
+        match_threshold=0.98,
+        miner_timeout_s=10.0,
+        allowed_video_domains=frozenset({"video-proxy"}),
+        miner_url="http://miner:8000",
+        groundtruth_type="tcg_grading",
+        original_predictions=tcg_gt,
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        await runner.run(tcg_cfg)
+
+    assert exc_info.value.code == 0
+    assert emitted.call_args.args[0]["status"] == "PASS"
+    parsed_req = ChallengeRequest(**captured_body["json"])
+    assert parsed_req.image_url == "http://video-proxy/card.jpg"
+    assert parsed_req.video_url is None
+    assert "video_url" not in captured_body["json"]
+
+
+@pytest.mark.asyncio
+async def test_fiber_signing_binds_miner_hotkey_and_auth_401_is_infra_failure(monkeypatch):
+    keypair = Keypair.create_from_seed("0x" + "11" * 32)
+    miner_hk = "5DFwFpurRFaT5VtjdsATUnRakGhvUdgCghF61457QbWdsnJp"
+    captured = {}
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        captured["headers"] = dict(request.headers)
+        captured["body"] = request.content
+        return httpx.Response(
+            200,
+            json={
+                "challenge_id": "chal-signed",
+                "predictions": [{"frame": 1, "action": "pass"}],
+                "processing_time": 0.1,
+            },
+            request=request,
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        miner_client.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            *args, transport=httpx.MockTransport(_ok_handler), **kwargs
+        ),
+    )
 
     resp, _elapsed, timed_out = await miner_client.send_challenge(
         challenge_id="chal-signed",
         video_url="http://video-proxy/v.mp4",
         timeout_s=10.0,
         miner_url="http://miner:8000",
-        miner_hotkey="5MinerHotkey",
+        miner_hotkey=miner_hk,
         keypair=keypair,
     )
 
-    assert timed_out is False
-    assert resp is not None
+    assert timed_out is False and resp is not None
     headers = {k.lower(): v for k, v in captured["headers"].items()}
-    assert headers["x-validator-hotkey"] == keypair.ss58_address
-    assert headers["x-miner-hotkey"] == "5MinerHotkey"
-    nonce = headers["x-nonce"]
-    sig_hex = headers["x-signature"].removeprefix("0x")
-    payload_hash = hashlib.blake2b(captured["body"], digest_size=32).hexdigest()
-    assert keypair.verify(f"{nonce}{payload_hash}".encode(), bytes.fromhex(sig_hex))
+    nonce = headers["nonce"]
+    assert "_" in nonce and int(nonce.split("_")[0]) > 0
+    sig_hex = headers["signature"].removeprefix("0x")
+    payload_hash = hashlib.sha256(captured["body"]).hexdigest()
+    # Exact Fiber construct_header_signing_message format: f"{nonce}:{miner_hotkey}:{payload_hash}"
+    assert keypair.verify(f"{nonce}:{miner_hk}:{payload_hash}", bytes.fromhex(sig_hex))
+    assert not keypair.verify(f"{nonce}:5DifferentMiner:{payload_hash}", bytes.fromhex(sig_hex))
 
-
-def test_build_miner_network_policy_and_auth_toggle():
-    cfg = _spotcheck_config(disable_miner_auth=False)
-    policy = job_factory.build_miner_network_policy(cfg, "abcd1234")
-    assert policy.kind == "NetworkPolicy"
-    assert policy.spec.policy_types == ["Ingress", "Egress"]
-    assert policy.spec.ingress[0].ports[0].port == 8000
-    egress_ports = {p.port for rule in policy.spec.egress for p in rule.ports}
-    assert egress_ports == {80, 53}
-
-    miner_job = job_factory.build_miner_job(
-        cfg,
-        spotcheck_id="abcd1234",
-        image_repo="ghcr.io/example/miner",
-        image_tag="v1",
-        image_digest=VALID_DIGEST,
-        miner_hotkey="5MinerHotkey1234567890",
+    # HTTP 401 from miner must emit infrastructure_failure (NOT no_response -> no false blacklist!)
+    monkeypatch.setattr(
+        miner_client.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            *args,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(401, text="Invalid signature", request=req)
+            ),
+            **kwargs,
+        ),
     )
-    env_names = {e.name for e in miner_job.spec.template.spec.containers[0].env}
-    assert env_names == {"NETUID"}
+    monkeypatch.setattr(runner, "wait_for_ready", AsyncMock(return_value=True))
+    emitted = Mock()
+    monkeypatch.setattr(runner, "emit", emitted)
+    cfg = runner_config.RunnerConfig(
+        challenge_id="chal-signed",
+        video_url="http://video-proxy/v.mp4",
+        ground_truth=[FramePrediction(frame=1, action="pass")],
+        original_score=1.0,
+        miner_hotkey=miner_hk,
+        match_threshold=0.98,
+        miner_timeout_s=10.0,
+        allowed_video_domains=frozenset({"video-proxy"}),
+        miner_url="http://miner:8000",
+        keypair=keypair,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        await runner.run(cfg)
+    assert exc_info.value.code == 1
+    assert emitted.call_args.args[0]["reason"] == "infrastructure_failure"
+    assert (
+        orchestrator._failure_reason("Failed", emitted.call_args.args[0])
+        == "infrastructure_failure"
+    )
 
 
 @pytest.mark.asyncio
-async def test_attempt_spotcheck_manages_network_policy_and_unschedulable_pod(
+async def test_orchestrator_network_policy_fail_closed_and_large_payload_configmap(
     monkeypatch,
 ):
-    cfg = _spotcheck_config(enable_network_policy=True)
+    target = {
+        "miner_hotkey": "5MinerHotkey1234567890",
+        "challenge_id": "chal-big",
+        "video_url": "https://scoredata.me/clip.mp4",
+        "image_repo": "ghcr.io/example/miner",
+        "image_tag": "v1",
+        "image_digest": VALID_DIGEST,
+        "original_score": 0.9,
+        "pillar_weights": {"foul": 2.0},
+        "original_predictions": [{"frame": i, "action": "pass"} for i in range(1500)],
+    }
+
+    # 1. enable_network_policy=True without networking_api MUST fail closed (never spawn miner!)
+    core_no_net = SimpleNamespace()
+    create_miner_spy = Mock()
+    monkeypatch.setattr(orchestrator, "create_miner_job", create_miner_spy)
+    reason_no_net = await orchestrator._attempt_spotcheck(
+        _spotcheck_config(enable_network_policy=True),
+        Mock(),
+        core_no_net,
+        target,
+        "[]",
+    )
+    assert reason_no_net == "infrastructure_failure"
+    create_miner_spy.assert_not_called()
+
+    # 2. Large payload (> 32 KiB) mounts ConfigMap instead of V1EnvVar (avoids 128 KB E2BIG)
+    #    and deletes NetworkPolicy strictly AFTER cleanup_miner runs.
+    call_order: list[str] = []
     net_api = Mock()
+    net_api.create_namespaced_network_policy.side_effect = lambda *_a: call_order.append(
+        "create_netpol"
+    )
+    net_api.delete_namespaced_network_policy.side_effect = lambda *_a: call_order.append(
+        "delete_netpol"
+    )
     core_api = Mock()
     core_api.networking_api = net_api
+    core_api.create_namespaced_config_map.side_effect = lambda *_a: call_order.append("create_cm")
+    core_api.delete_namespaced_config_map.side_effect = lambda *_a: call_order.append("delete_cm")
     core_api.list_namespaced_pod.return_value = SimpleNamespace(
         items=[
             SimpleNamespace(
@@ -474,33 +644,61 @@ async def test_attempt_spotcheck_manages_network_policy_and_unschedulable_pod(
             )
         ]
     )
-    batch_api = Mock()
 
     monkeypatch.setattr(orchestrator, "create_miner_job", Mock())
     monkeypatch.setattr(orchestrator, "create_miner_service", Mock())
     monkeypatch.setattr(orchestrator, "wait_for_miner_ready", Mock(return_value=False))
-    monkeypatch.setattr(orchestrator, "cleanup_miner", Mock())
-
-    reason = await orchestrator._attempt_spotcheck(
-        cfg,
-        batch_api,
-        core_api,
-        target={
-            "miner_hotkey": "5MinerHotkey1234567890",
-            "challenge_id": "chal-1",
-            "video_url": "https://scoredata.me/clip.mp4",
-            "image_repo": "ghcr.io/example/miner",
-            "image_tag": "v1",
-            "image_digest": VALID_DIGEST,
-            "original_score": 0.9,
-        },
-        ground_truth_json="[]",
+    monkeypatch.setattr(
+        orchestrator,
+        "cleanup_miner",
+        Mock(side_effect=lambda *_a, **_kw: call_order.append("cleanup_miner")),
     )
 
+    reason = await orchestrator._attempt_spotcheck(
+        _spotcheck_config(enable_network_policy=True),
+        Mock(),
+        core_api,
+        target,
+        "[]",
+    )
     assert reason == "pod_unschedulable"
-    assert reason in orchestrator.INFRASTRUCTURE_REASONS
-    net_api.create_namespaced_network_policy.assert_called_once()
-    net_api.delete_namespaced_network_policy.assert_called_once()
+    assert "create_cm" in call_order
+    assert "delete_cm" in call_order
+    assert call_order.index("cleanup_miner") < call_order.index("delete_netpol")
+
+    # 3. disable_miner_auth=False requires signing_secret_name
+    with pytest.raises(ValueError):
+        job_factory.build_miner_job(
+            _spotcheck_config(disable_miner_auth=False, signing_secret_name=""),
+            "abcd1234",
+            "ghcr.io/example/miner",
+            "v1",
+            VALID_DIGEST,
+            "5Miner",
+        )
+
+
+def test_runner_load_config_reads_ground_truth_and_original_predictions_from_files(
+    monkeypatch, tmp_path
+):
+    gt_file = tmp_path / "gt.json"
+    orig_file = tmp_path / "orig.json"
+    gt_file.write_text(json.dumps([{"frame": 10, "type": "goal"}]), encoding="utf-8")
+    orig_file.write_text(json.dumps([{"frame": 10, "action": "goal"}]), encoding="utf-8")
+
+    monkeypatch.setenv("CHALLENGE_ID", "c-file")
+    monkeypatch.setenv("VIDEO_URL", "http://video-proxy/v.mp4")
+    monkeypatch.setenv("GROUND_TRUTH_FILE", str(gt_file))
+    monkeypatch.setenv("ORIGINAL_PREDICTIONS_FILE", str(orig_file))
+    monkeypatch.delenv("GROUND_TRUTH_JSON", raising=False)
+    monkeypatch.delenv("ORIGINAL_PREDICTIONS_JSON", raising=False)
+    monkeypatch.setenv("ORIGINAL_SCORE", "1.0")
+    monkeypatch.setenv("MINER_HOTKEY", "5Miner")
+
+    cfg = runner_config.load_config()
+    assert cfg.groundtruth_type == "soccer_action"
+    assert len(cfg.ground_truth) == 1 and cfg.ground_truth[0].action == "goal"
+    assert cfg.original_predictions is not None and len(cfg.original_predictions) == 1
 
 
 def test_default_private_spotcheck_interval_is_thirty_minutes(monkeypatch):

@@ -312,7 +312,10 @@ async def collect_recent_challenge_scores_by_validator_miner(
     eligible_uids: set[int] | None = None,
     excluded_uids: set[int] | None = None,
     compliance_failure_tuples: set[ComplianceFailureTuple] | None = None,
+    block_at_registration_by_uid: dict[int, int] | None = None,
+    enforce_lane: bool = False,
 ) -> dict[tuple[str, int], deque]:
+    normalized_lane = str(lane or "public").strip().lower() or "public"
     challenge_scores: dict[tuple[str, int], deque] = defaultdict(
         lambda: deque(maxlen=K)
     )
@@ -323,6 +326,15 @@ async def collect_recent_challenge_scores_by_validator_miner(
             payload = line.get("payload") or {}
             if payload.get("element_id") != element_id:
                 continue
+            if enforce_lane:
+                payload_lane = (
+                    str(payload.get("lane") or line.get("lane") or "public")
+                    .strip()
+                    .lower()
+                    or "public"
+                )
+                if payload_lane != normalized_lane:
+                    continue
             telemetry = payload.get("telemetry") or {}
             miner_info = telemetry.get("miner") or {}
             miner_hk = (miner_info.get("hotkey") or "").strip()
@@ -349,6 +361,10 @@ async def collect_recent_challenge_scores_by_validator_miner(
                 continue
             challenge_key = f"{validator_hk}:{challenge_id}"
             challenge_block = _extract_sample_block(line, payload, telemetry) or 0
+            if block_at_registration_by_uid is not None:
+                reg_block = block_at_registration_by_uid.get(miner_uid)
+                if reg_block is not None and challenge_block < reg_block:
+                    continue
             challenge_scores[(validator_hk, miner_uid)].append(
                 (challenge_key, float(score), int(challenge_block))
             )
@@ -390,9 +406,14 @@ async def get_winner_for_element(
         hk: i for i, hk in enumerate(meta.hotkeys) if hk not in blacklisted_hotkeys
     }
     valid_private_commitments: dict[str, tuple[int, dict]] = {}
+    earliest_private_commit_blocks: dict[str, int] = {}
     if normalized_lane == "private":
         valid_private_commitments = await get_valid_private_commitments(
-            subtensor, meta, blacklisted_hotkeys, element_id=element_id
+            subtensor,
+            meta,
+            blacklisted_hotkeys,
+            element_id=element_id,
+            out_first_commit_blocks=earliest_private_commit_blocks,
         )
         hk_to_uid = {
             hk: uid
@@ -635,6 +656,11 @@ async def get_winner_for_element(
             coldkey = str(meta_coldkeys[int(uid)] or "").strip()
             if coldkey:
                 row["coldkey"] = coldkey
+        if normalized_lane == "private" and hk in valid_private_commitments:
+            _cblk, cobj = valid_private_commitments[hk]
+            digest = str(cobj.get("image_digest") or "").strip()
+            if digest:
+                row["image_digest"] = digest
         commit_block = _select_representative_commit_block(
             commit_blocks_by_uid.get(uid, Counter())
         )
@@ -745,6 +771,13 @@ async def get_winner_for_element(
             )
 
             challenge_batch_size = settings.SCOREVISION_WINDOW_K_PER_VALIDATOR
+            reg_blocks_by_uid: dict[int, int] | None = None
+            if normalized_lane == "private" and hasattr(meta, "block_at_registration"):
+                reg_blocks_by_uid = {
+                    uid: int(meta.block_at_registration[uid])
+                    for uid in uid_to_hk
+                    if 0 <= uid < len(meta.block_at_registration)
+                }
             challenge_scores_by_validator_miner = (
                 await collect_recent_challenge_scores_by_validator_miner(
                     tail=tail,
@@ -757,6 +790,8 @@ async def get_winner_for_element(
                     eligible_uids=None,
                     excluded_uids=excluded_uids_for_tiebreak,
                     compliance_failure_tuples=compliance_failure_tuples,
+                    block_at_registration_by_uid=reg_blocks_by_uid,
+                    enforce_lane=(normalized_lane == "private"),
                 )
             )
             if normalized_lane != "private":
@@ -808,7 +843,7 @@ async def get_winner_for_element(
 
             if normalized_lane == "private":
                 first_commit_block_by_hk_tiebreak = {
-                    hk: int(block)
+                    hk: int(earliest_private_commit_blocks.get(hk, block))
                     for hk, (block, _obj) in valid_private_commitments.items()
                 }
             else:

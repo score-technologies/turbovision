@@ -674,6 +674,7 @@ def _ranked_private_rows(
     min_samples: int,
     winner_uid: int | None = None,
     dedupe_coldkeys: bool = True,
+    dedupe_image_digests: bool = True,
 ) -> list[dict[str, float | int | str]]:
     positive_rows = [
         row
@@ -694,18 +695,34 @@ def _ranked_private_rows(
             ),
             None,
         )
-        if winner_idx is not None and winner_idx > 0:
+        if winner_idx is None:
+            # Winner was routed to fallback/TARGET_UID or disqualified from eligible pool;
+            # never fall back to awarding 80% to the top rejected provisional copycat.
+            return []
+        if winner_idx > 0:
             sorted_rows.insert(0, sorted_rows.pop(winner_idx))
 
+    enforce_non_empty_coldkey = dedupe_coldkeys and any(
+        bool(str(r.get("coldkey") or "").strip()) for r in sorted_rows
+    )
     selected_rows: list[dict[str, float | int | str]] = []
     seen_coldkeys: set[str] = set()
+    seen_digests: set[str] = set()
     for row in sorted_rows:
         if dedupe_coldkeys:
             coldkey = str(row.get("coldkey") or "").strip()
+            if enforce_non_empty_coldkey and not coldkey:
+                continue
             if coldkey:
                 if coldkey in seen_coldkeys:
                     continue
                 seen_coldkeys.add(coldkey)
+        if dedupe_image_digests:
+            digest = str(row.get("image_digest") or "").strip()
+            if digest:
+                if digest in seen_digests:
+                    continue
+                seen_digests.add(digest)
         selected_rows.append(row)
         if len(selected_rows) >= len(PRIVATE_TRACK_RANKED_WEIGHT_SHARES):
             break
@@ -726,6 +743,7 @@ def _private_ranked_weight_allocations(
     min_samples: int,
     winner_uid: int | None = None,
     dedupe_coldkeys: bool = True,
+    dedupe_image_digests: bool = True,
 ) -> list[tuple[int, float, dict[str, float | int | str]]]:
     allocations: list[tuple[int, float, dict[str, float | int | str]]] = []
     for idx, row in enumerate(
@@ -734,6 +752,7 @@ def _private_ranked_weight_allocations(
             min_samples=min_samples,
             winner_uid=winner_uid,
             dedupe_coldkeys=dedupe_coldkeys,
+            dedupe_image_digests=dedupe_image_digests,
         )
     ):
         try:

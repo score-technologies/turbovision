@@ -27,9 +27,23 @@ class SpotcheckConfig:
     test_mode: bool
     enable_network_policy: bool = True
     disable_miner_auth: bool = True
+    signing_secret_name: str = ""
+    prediction_match_threshold: str = "0.85"
+    require_original_predictions: bool = False
 
 
 def load_config() -> SpotcheckConfig:
+    disable_miner_auth = os.environ.get("SPOTCHECK_DISABLE_MINER_AUTH", "true").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    signing_secret_name = os.environ.get("SPOTCHECK_SIGNING_SECRET", "").strip()
+    if not disable_miner_auth and not signing_secret_name:
+        raise ValueError(
+            "SPOTCHECK_SIGNING_SECRET must be set when SPOTCHECK_DISABLE_MINER_AUTH=false"
+        )
+
     return SpotcheckConfig(
         namespace=os.environ.get("SPOTCHECK_NAMESPACE", "spotcheck"),
         runner_image=os.environ["RUNNER_IMAGE"],
@@ -54,6 +68,9 @@ def load_config() -> SpotcheckConfig:
         test_mode=os.environ.get("TEST_MODE", "").lower() in ("1", "true", "yes"),
         enable_network_policy=os.environ.get("ENABLE_MINER_NETWORK_POLICY", "true").lower()
         in ("1", "true", "yes"),
-        disable_miner_auth=os.environ.get("SPOTCHECK_DISABLE_MINER_AUTH", "true").lower()
+        disable_miner_auth=disable_miner_auth,
+        signing_secret_name=signing_secret_name,
+        prediction_match_threshold=os.environ.get("PREDICTION_MATCH_THRESHOLD", "0.85"),
+        require_original_predictions=os.environ.get("REQUIRE_ORIGINAL_PREDICTIONS", "false").lower()
         in ("1", "true", "yes"),
     )

@@ -33,6 +33,7 @@ async def fetch_pending_spotchecks(api_url: str, auth_token: str) -> list[dict]:
                 "video_url": item["challenge_url"],
                 "original_score": item["original_score"],
                 "groundtruth_type": item.get("groundtruth_type", ""),
+                "pillar_weights": item.get("pillar_weights"),
                 "original_predictions": item.get("original_predictions"),
             }
         )

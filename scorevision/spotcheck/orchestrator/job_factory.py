@@ -1,4 +1,5 @@
 import hashlib
+import secrets
 import time
 
 from kubernetes import client as k8s
@@ -6,13 +7,19 @@ from kubernetes import client as k8s
 from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
 from scorevision.utils.docker_hub import is_valid_image_digest
 
+CHECKER_PAYLOAD_MOUNT_PATH = "/etc/spotcheck"
+
 
 def generate_spotcheck_id(hotkey: str, challenge_id: str) -> str:
-    suffix = hashlib.sha256(f"{hotkey}-{challenge_id}-{time.time()}".encode()).hexdigest()[:8]
+    salt = secrets.token_hex(8)
+    suffix = hashlib.sha256(
+        f"{hotkey}-{challenge_id}-{time.time_ns()}-{salt}".encode()
+    ).hexdigest()[:12]
     return suffix
 
 
 def _build_image_reference(image_repo: str, image_tag: str, image_digest: str) -> str:
+    del image_tag
     if not is_valid_image_digest(image_digest):
         raise ValueError("a valid sha256 image digest is required")
     return f"{image_repo}@{image_digest}"
@@ -26,6 +33,9 @@ def build_miner_job(
     image_digest: str,
     miner_hotkey: str,
 ) -> k8s.V1Job:
+    if not cfg.disable_miner_auth and not cfg.signing_secret_name:
+        raise ValueError("signing_secret_name must be configured when disable_miner_auth is False")
+
     name = f"spotcheck-miner-{spotcheck_id}"
     image_ref = _build_image_reference(image_repo, image_tag, image_digest)
     labels = {
@@ -48,6 +58,7 @@ def build_miner_job(
     container = k8s.V1Container(
         name="miner",
         image=image_ref,
+        image_pull_policy="Always",
         ports=[k8s.V1ContainerPort(container_port=8000)],
         env=miner_env,
         resources=k8s.V1ResourceRequirements(
@@ -75,6 +86,7 @@ def build_miner_job(
             allow_privilege_escalation=False,
             read_only_root_filesystem=False,
             capabilities=k8s.V1Capabilities(drop=["ALL"]),
+            seccomp_profile=k8s.V1SeccompProfile(type="RuntimeDefault"),
         ),
     )
 
@@ -82,6 +94,7 @@ def build_miner_job(
         containers=[container],
         restart_policy="OnFailure",
         automount_service_account_token=False,
+        enable_service_links=False,
         image_pull_secrets=[k8s.V1LocalObjectReference(name=cfg.ghcr_secret)],
         tolerations=[
             k8s.V1Toleration(
@@ -208,6 +221,32 @@ def build_miner_service(
     )
 
 
+def build_checker_payload_configmap(
+    cfg: SpotcheckConfig,
+    spotcheck_id: str,
+    ground_truth_json: str,
+    original_predictions_json: str = "",
+) -> k8s.V1ConfigMap:
+    """Store checker payloads in a ConfigMap to avoid Linux 128 KB V1EnvVar E2BIG limits."""
+    data = {"ground_truth.json": ground_truth_json}
+    if original_predictions_json:
+        data["original_predictions.json"] = original_predictions_json
+    return k8s.V1ConfigMap(
+        api_version="v1",
+        kind="ConfigMap",
+        metadata=k8s.V1ObjectMeta(
+            name=f"spotcheck-payload-{spotcheck_id}",
+            namespace=cfg.namespace,
+            labels={
+                "app": "spotcheck",
+                "role": "checker-payload",
+                "spotcheck-id": spotcheck_id,
+            },
+        ),
+        data=data,
+    )
+
+
 def build_checker_job(
     cfg: SpotcheckConfig,
     spotcheck_id: str,
@@ -218,6 +257,8 @@ def build_checker_job(
     miner_hotkey: str,
     groundtruth_type: str = "",
     original_predictions_json: str = "",
+    pillar_weights_json: str = "",
+    payload_configmap_name: str = "",
 ) -> k8s.V1Job:
     job_name = f"spotcheck-checker-{spotcheck_id}"
     miner_service_url = f"http://spotcheck-miner-{spotcheck_id}:8000"
@@ -232,36 +273,102 @@ def build_checker_job(
         k8s.V1EnvVar(name="MINER_URL", value=miner_service_url),
         k8s.V1EnvVar(name="CHALLENGE_ID", value=challenge_id),
         k8s.V1EnvVar(name="VIDEO_URL", value=video_url),
-        k8s.V1EnvVar(name="GROUND_TRUTH_JSON", value=ground_truth_json),
         k8s.V1EnvVar(name="ORIGINAL_SCORE", value=str(original_score)),
         k8s.V1EnvVar(name="MINER_HOTKEY", value=miner_hotkey),
         k8s.V1EnvVar(name="MATCH_THRESHOLD", value=cfg.match_threshold),
+        k8s.V1EnvVar(
+            name="PREDICTION_MATCH_THRESHOLD",
+            value=cfg.prediction_match_threshold,
+        ),
+        k8s.V1EnvVar(
+            name="REQUIRE_ORIGINAL_PREDICTIONS",
+            value="true" if cfg.require_original_predictions else "false",
+        ),
         k8s.V1EnvVar(name="MINER_TIMEOUT_S", value=cfg.miner_timeout_s),
         k8s.V1EnvVar(
             name="ALLOWED_VIDEO_DOMAINS",
             value=f"{cfg.allowed_video_domains},video-proxy",
         ),
     ]
+    volume_mounts: list[k8s.V1VolumeMount] = []
+    volumes: list[k8s.V1Volume] = []
+
+    if payload_configmap_name:
+        checker_env.append(
+            k8s.V1EnvVar(
+                name="GROUND_TRUTH_FILE",
+                value=f"{CHECKER_PAYLOAD_MOUNT_PATH}/ground_truth.json",
+            )
+        )
+        if original_predictions_json:
+            checker_env.append(
+                k8s.V1EnvVar(
+                    name="ORIGINAL_PREDICTIONS_FILE",
+                    value=f"{CHECKER_PAYLOAD_MOUNT_PATH}/original_predictions.json",
+                )
+            )
+        volume_mounts.append(
+            k8s.V1VolumeMount(
+                name="spotcheck-payload",
+                mount_path=CHECKER_PAYLOAD_MOUNT_PATH,
+                read_only=True,
+            )
+        )
+        volumes.append(
+            k8s.V1Volume(
+                name="spotcheck-payload",
+                config_map=k8s.V1ConfigMapVolumeSource(name=payload_configmap_name),
+            )
+        )
+    else:
+        checker_env.append(k8s.V1EnvVar(name="GROUND_TRUTH_JSON", value=ground_truth_json))
+        if original_predictions_json:
+            checker_env.append(
+                k8s.V1EnvVar(name="ORIGINAL_PREDICTIONS_JSON", value=original_predictions_json)
+            )
+
     if groundtruth_type:
         checker_env.append(k8s.V1EnvVar(name="GROUNDTRUTH_TYPE", value=groundtruth_type))
-    if original_predictions_json:
+    if pillar_weights_json:
+        checker_env.append(k8s.V1EnvVar(name="PILLAR_WEIGHTS_JSON", value=pillar_weights_json))
+    if cfg.signing_secret_name:
         checker_env.append(
-            k8s.V1EnvVar(name="ORIGINAL_PREDICTIONS_JSON", value=original_predictions_json)
+            k8s.V1EnvVar(
+                name="SPOTCHECK_SIGNING_SEED",
+                value_from=k8s.V1EnvVarSource(
+                    secret_key_ref=k8s.V1SecretKeySelector(
+                        name=cfg.signing_secret_name,
+                        key="seed",
+                    )
+                ),
+            )
         )
 
     container = k8s.V1Container(
         name="checker",
         image=cfg.runner_image,
         env=checker_env,
+        volume_mounts=volume_mounts or None,
         resources=k8s.V1ResourceRequirements(
             requests={"cpu": "1", "memory": "2Gi"},
             limits={"cpu": "2", "memory": "4Gi"},
+        ),
+        security_context=k8s.V1SecurityContext(
+            run_as_non_root=True,
+            run_as_user=1000,
+            allow_privilege_escalation=False,
+            read_only_root_filesystem=True,
+            capabilities=k8s.V1Capabilities(drop=["ALL"]),
+            seccomp_profile=k8s.V1SeccompProfile(type="RuntimeDefault"),
         ),
     )
 
     pod_spec = k8s.V1PodSpec(
         containers=[container],
+        volumes=volumes or None,
         restart_policy="Never",
+        automount_service_account_token=False,
+        enable_service_links=False,
         node_selector={"spotcheck-role": "system"},
         image_pull_secrets=[k8s.V1LocalObjectReference(name=cfg.runner_image_secret)],
         affinity=k8s.V1Affinity(
