@@ -8,9 +8,7 @@ from scorevision.utils.docker_hub import is_valid_image_digest
 
 
 def generate_spotcheck_id(hotkey: str, challenge_id: str) -> str:
-    suffix = hashlib.sha256(
-        f"{hotkey}-{challenge_id}-{time.time()}".encode()
-    ).hexdigest()[:8]
+    suffix = hashlib.sha256(f"{hotkey}-{challenge_id}-{time.time()}".encode()).hexdigest()[:8]
     return suffix
 
 
@@ -40,6 +38,7 @@ def build_miner_job(
     container = k8s.V1Container(
         name="miner",
         image=image_ref,
+        image_pull_policy="Always",
         ports=[k8s.V1ContainerPort(container_port=8000)],
         env=[
             k8s.V1EnvVar(name="VERIFY_ENABLED", value="false"),
@@ -47,7 +46,6 @@ def build_miner_job(
             k8s.V1EnvVar(name="VERIFY", value="false"),
             k8s.V1EnvVar(name="BLACKLIST", value="false"),
             k8s.V1EnvVar(name="NETUID", value=str(cfg.netuid)),
-            k8s.V1EnvVar(name="SPOTCHECK_MODE", value="true"),
         ],
         resources=k8s.V1ResourceRequirements(
             requests={
@@ -74,6 +72,7 @@ def build_miner_job(
             allow_privilege_escalation=False,
             read_only_root_filesystem=False,
             capabilities=k8s.V1Capabilities(drop=["ALL"]),
+            seccomp_profile=k8s.V1SeccompProfile(type="RuntimeDefault"),
         ),
     )
 
@@ -81,6 +80,7 @@ def build_miner_job(
         containers=[container],
         restart_policy="OnFailure",
         automount_service_account_token=False,
+        enable_service_links=False,
         image_pull_secrets=[k8s.V1LocalObjectReference(name=cfg.ghcr_secret)],
         tolerations=[
             k8s.V1Toleration(
@@ -181,11 +181,19 @@ def build_checker_job(
             requests={"cpu": "1", "memory": "2Gi"},
             limits={"cpu": "2", "memory": "4Gi"},
         ),
+        security_context=k8s.V1SecurityContext(
+            allow_privilege_escalation=False,
+            read_only_root_filesystem=True,
+            capabilities=k8s.V1Capabilities(drop=["ALL"]),
+            seccomp_profile=k8s.V1SeccompProfile(type="RuntimeDefault"),
+        ),
     )
 
     pod_spec = k8s.V1PodSpec(
         containers=[container],
         restart_policy="Never",
+        automount_service_account_token=False,
+        enable_service_links=False,
         node_selector={"spotcheck-role": "system"},
         image_pull_secrets=[k8s.V1LocalObjectReference(name=cfg.runner_image_secret)],
         affinity=k8s.V1Affinity(

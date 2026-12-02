@@ -1084,9 +1084,9 @@ async def spotcheck_loop() -> None:
             miner = registered_hotkeys[chosen["miner_hotkey"]]
             coldkey = metagraph.coldkeys[miner.uid]
 
-            image_repo = chosen.get("image_repo", miner.image_repo)
-            image_tag = chosen.get("image_tag", miner.image_tag)
-            image_digest = chosen.get("image_digest", "")
+            image_repo = chosen.get("image_repo") or miner.image_repo
+            image_tag = chosen.get("image_tag") or miner.image_tag
+            image_digest = chosen.get("image_digest") or miner.image_digest
             scoring_version = chosen.get("scoring_version", 0)
 
             spotcheck = PendingSpotcheck(
