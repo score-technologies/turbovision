@@ -4,11 +4,14 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from scorevision.spotcheck.orchestrator import main as orchestrator
 from scorevision.spotcheck.orchestrator import miner_registry
 from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
 from scorevision.spotcheck.orchestrator.job_factory import (
+    _build_image_reference,
     build_checker_job,
     build_miner_job,
+    generate_spotcheck_id,
 )
 from scorevision.utils import docker_hub
 
@@ -45,13 +48,33 @@ def _spotcheck_config(**overrides) -> SpotcheckConfig:
 
 
 @pytest.mark.asyncio
-async def test_miner_registry_ignores_trailing_non_private_commitments(monkeypatch):
+async def test_miner_registry_enforces_latest_valid_commit_registration_and_digest(
+    monkeypatch,
+):
     class _FakeSubtensor:
         def __init__(self, network: str):
             self.network = network
 
         async def metagraph(self, _netuid: int):
-            return SimpleNamespace(hotkeys=["hk-evader", "hk-digest-only", "hk-public"])
+            return SimpleNamespace(
+                hotkeys=[
+                    "hk-evader",
+                    "hk-digest-only",
+                    "hk-prereg",
+                    "hk-tag-only",
+                    "hk-evil-reg",
+                    "hk-no-axon",
+                ],
+                block_at_registration=[100, 100, 200, 100, 100, 100],
+                axons=[
+                    SimpleNamespace(ip="93.184.216.34", port=8000),
+                    SimpleNamespace(ip="93.184.216.35", port=8000),
+                    SimpleNamespace(ip="93.184.216.36", port=8000),
+                    SimpleNamespace(ip="93.184.216.37", port=8000),
+                    SimpleNamespace(ip="93.184.216.38", port=8000),
+                    SimpleNamespace(ip="0.0.0.0", port=0),
+                ],
+            )
 
     async def _fake_commitments(_subtensor, _netuid: int):
         return {
@@ -82,10 +105,7 @@ async def test_miner_registry_ignores_trailing_non_private_commitments(monkeypat
                         }
                     ),
                 ),
-                (
-                    200,
-                    json.dumps({"role": "miner", "track": "public", "slug": "decoy"}),
-                ),
+                (200, json.dumps({"role": "miner", "track": "public", "slug": "decoy"})),
                 (210, "not-valid-json"),
             ],
             "hk-digest-only": [
@@ -102,8 +122,57 @@ async def test_miner_registry_ignores_trailing_non_private_commitments(monkeypat
                     ),
                 ),
             ],
-            "hk-public": [
-                (90, json.dumps({"role": "miner", "track": "public"})),
+            "hk-prereg": [
+                (
+                    150,
+                    json.dumps(
+                        {
+                            "role": "miner",
+                            "track": "private",
+                            "image_repo": "ghcr.io/stale/miner",
+                            "image_digest": VALID_DIGEST,
+                        }
+                    ),
+                ),
+            ],
+            "hk-tag-only": [
+                (
+                    150,
+                    json.dumps(
+                        {
+                            "role": "miner",
+                            "track": "private",
+                            "image_repo": "ghcr.io/unpinned/miner",
+                            "image_tag": "latest",
+                        }
+                    ),
+                ),
+            ],
+            "hk-evil-reg": [
+                (
+                    150,
+                    json.dumps(
+                        {
+                            "role": "miner",
+                            "track": "private",
+                            "image_repo": "evil.attacker.com/user/miner",
+                            "image_digest": VALID_DIGEST,
+                        }
+                    ),
+                ),
+            ],
+            "hk-no-axon": [
+                (
+                    150,
+                    json.dumps(
+                        {
+                            "role": "miner",
+                            "track": "private",
+                            "image_repo": "ghcr.io/noaxon/miner",
+                            "image_digest": VALID_DIGEST,
+                        }
+                    ),
+                ),
             ],
         }
 
@@ -121,7 +190,7 @@ async def test_miner_registry_ignores_trailing_non_private_commitments(monkeypat
     assert miners["hk-digest-only"].image_digest == VALID_DIGEST
 
 
-def test_parse_private_commitment_rejects_validator_role_and_non_dict():
+def test_parse_private_commitment_rejects_validator_role_non_dict_and_non_ghcr():
     assert miner_registry._parse_private_commitment("[]") is None
     assert (
         miner_registry._parse_private_commitment(
@@ -136,19 +205,57 @@ def test_parse_private_commitment_rejects_validator_role_and_non_dict():
         )
         is None
     )
+    assert (
+        miner_registry._parse_private_commitment(
+            json.dumps(
+                {
+                    "role": "miner",
+                    "track": "private",
+                    "image_repo": "docker.io/library/ubuntu",
+                    "image_digest": VALID_DIGEST,
+                }
+            )
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_repo",
+    [
+        "",
+        "evil.attacker.com/org/repo",
+        "docker.io/library/ubuntu",
+        "localhost:5000/org/repo",
+        "ghcr.io/ghcr.io/org/repo",
+        "ghcr.io/org/../escape",
+        "single-segment",
+    ],
+)
+def test_image_repo_validation_rejects_non_ghcr_or_malformed_repos(bad_repo):
+    assert docker_hub.is_valid_image_repo(bad_repo) is False
+    with pytest.raises(ValueError):
+        _build_image_reference(bad_repo, "v1", VALID_DIGEST)
 
 
 @pytest.mark.asyncio
-async def test_oci_image_index_resolves_amd64_child_layer_sizes(monkeypatch):
-    amd64_digest = "sha256:" + "1" * 64
-    attestation_digest = "sha256:" + "2" * 64
-    layer_bytes = 40 * docker_hub.BYTES_PER_GB
+async def test_oci_image_index_normalizes_ghcr_prefix_and_checks_all_amd64_variants(
+    monkeypatch,
+):
+    small_amd64 = "sha256:" + "1" * 64
+    large_amd64 = "sha256:" + "2" * 64
+    attestation_digest = "sha256:" + "3" * 64
 
     index_manifest = {
         "mediaType": "application/vnd.oci.image.index.v1+json",
         "manifests": [
             {
-                "digest": amd64_digest,
+                "digest": small_amd64,
+                "size": 1024,
+                "platform": {"architecture": "amd64", "os": "linux"},
+            },
+            {
+                "digest": large_amd64,
                 "size": 2048,
                 "platform": {"architecture": "amd64", "os": "linux"},
             },
@@ -160,17 +267,26 @@ async def test_oci_image_index_resolves_amd64_child_layer_sizes(monkeypatch):
             },
         ],
     }
-    child_manifest = {
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {"size": 4096},
-        "layers": [{"size": layer_bytes}],
-    }
+
+    seen_paths: list[str] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith(f"/manifests/{VALID_DIGEST}"):
+        seen_paths.append(request.url.path)
+        assert "/v2/ghcr.io/" not in request.url.path
+        if request.url.path == f"/v2/org/bloated/manifests/{VALID_DIGEST}":
             return httpx.Response(200, json=index_manifest, request=request)
-        if request.url.path.endswith(f"/manifests/{amd64_digest}"):
-            return httpx.Response(200, json=child_manifest, request=request)
+        if request.url.path == f"/v2/org/bloated/manifests/{small_amd64}":
+            return httpx.Response(
+                200,
+                json={"config": {"size": 1024}, "layers": [{"size": 2 * docker_hub.BYTES_PER_GB}]},
+                request=request,
+            )
+        if request.url.path == f"/v2/org/bloated/manifests/{large_amd64}":
+            return httpx.Response(
+                200,
+                json={"config": {"size": 4096}, "layers": [{"size": 40 * docker_hub.BYTES_PER_GB}]},
+                request=request,
+            )
         raise AssertionError(f"Unexpected manifest fetch: {request.url}")
 
     transport = httpx.MockTransport(_handler)
@@ -182,122 +298,186 @@ async def test_oci_image_index_resolves_amd64_child_layer_sizes(monkeypatch):
     )
     monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="registry-token"))
 
-    size_gb = await docker_hub.fetch_image_size_gb("org/bloated", VALID_DIGEST)
+    size_gb = await docker_hub.fetch_image_size_gb("ghcr.io/org/bloated", VALID_DIGEST)
 
     assert size_gb is not None
     assert size_gb > 39.9
     assert docker_hub.exceeds_size_limit(size_gb, 30.0) is True
+    assert all(not p.endswith(attestation_digest) for p in seen_paths)
 
 
 @pytest.mark.asyncio
-async def test_oci_index_without_amd64_skips_attestation_and_uses_max_child_size(
+async def test_oci_index_fail_closed_on_nested_depth_empty_index_and_negative_sizes(
     monkeypatch,
 ):
-    arm64_digest = "sha256:" + "3" * 64
-    attestation_digest = "sha256:" + "4" * 64
+    child_index_digest = "sha256:" + "5" * 64
+    grandchild_digest = "sha256:" + "6" * 64
 
-    index_manifest = {
-        "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
-        "manifests": [
-            {
-                "digest": arm64_digest,
-                "size": 1800,
-                "platform": {"architecture": "arm64", "os": "linux"},
-            },
-            {
-                "digest": attestation_digest,
-                "size": 900,
-                "platform": {"architecture": "unknown", "os": "unknown"},
-                "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
-            },
-        ],
-    }
-    arm64_manifest = {
-        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-        "config": {"size": 2048},
-        "layers": [{"size": 12 * docker_hub.BYTES_PER_GB}],
-    }
-
-    fetched: list[str] = []
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        fetched.append(request.url.path)
-        if request.url.path.endswith(f"/manifests/{VALID_DIGEST}"):
-            return httpx.Response(200, json=index_manifest, request=request)
-        if request.url.path.endswith(f"/manifests/{arm64_digest}"):
-            return httpx.Response(200, json=arm64_manifest, request=request)
-        raise AssertionError(f"Should not fetch attestation manifest: {request.url}")
-
-    transport = httpx.MockTransport(_handler)
     real_async_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        docker_hub.httpx,
-        "AsyncClient",
-        lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
+
+    def _make_client(handler):
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(
+            docker_hub.httpx,
+            "AsyncClient",
+            lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
+        )
+
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+
+    # 1. Nested index exceeding MAX_MANIFEST_INDEX_DEPTH (depth 2 -> raises InvalidManifestError)
+    def _nested_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(VALID_DIGEST):
+            return httpx.Response(
+                200,
+                json={
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [{"digest": child_index_digest}],
+                },
+                request=request,
+            )
+        if request.url.path.endswith(child_index_digest):
+            return httpx.Response(
+                200,
+                json={
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [{"digest": grandchild_digest}],
+                },
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [{"digest": VALID_DIGEST}],
+            },
+            request=request,
+        )
+
+    _make_client(_nested_handler)
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/org/nested", VALID_DIGEST)
+
+    # 2. Empty manifests list -> raises InvalidManifestError
+    _make_client(
+        lambda req: httpx.Response(
+            200,
+            json={"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": []},
+            request=req,
+        )
     )
-    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="registry-token"))
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/org/empty", VALID_DIGEST)
 
-    size_gb = await docker_hub.fetch_image_size_gb("org/arm-only", VALID_DIGEST)
+    # 3. Negative layer size -> raises InvalidManifestError
+    _make_client(
+        lambda req: httpx.Response(
+            200,
+            json={"layers": [{"size": -1000}], "config": {"size": 100}},
+            request=req,
+        )
+    )
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/org/negative", VALID_DIGEST)
 
-    assert size_gb is not None
-    assert 11.9 < size_gb < 12.1
-    assert docker_hub.exceeds_size_limit(size_gb, 30.0) is False
-    assert all(not path.endswith(attestation_digest) for path in fetched)
+    # 4. exceeds_size_limit(None, ...) fails closed
+    assert docker_hub.exceeds_size_limit(None, 30.0) is True
 
 
-def test_miner_job_removes_spotcheck_mode_and_disables_service_links():
+@pytest.mark.asyncio
+async def test_orchestrator_fails_closed_on_unknown_size_and_blacklists_invalid_manifest(
+    monkeypatch,
+):
+    target = {
+        "miner_hotkey": "5MinerHotkey1234567890",
+        "challenge_id": "chal-1",
+        "image_repo": "ghcr.io/org/miner",
+        "image_tag": "v1",
+        "image_digest": VALID_DIGEST,
+        "original_score": 0.9,
+        "video_url": "https://scoredata.me/v.mp4",
+    }
+
+    report = AsyncMock(return_value=True)
+    remove = AsyncMock(return_value=True)
+    gt_fetch = AsyncMock(return_value=[{"frame": 1, "action": "pass"}])
+    monkeypatch.setattr(orchestrator, "check_image_accessible", AsyncMock(return_value=True))
+    monkeypatch.setattr(orchestrator, "report_failed_spotcheck", report)
+    monkeypatch.setattr(orchestrator, "remove_completed_spotcheck", remove)
+    monkeypatch.setattr(orchestrator, "fetch_ground_truth", gt_fetch)
+
+    # Transient None size -> skips without blacklisting and keeps queued (never pulls container)
+    monkeypatch.setattr(orchestrator, "fetch_image_size_gb", AsyncMock(return_value=None))
+    await orchestrator._run_single_spotcheck(_spotcheck_config(), object(), object(), target)
+    report.assert_not_awaited()
+    remove.assert_not_awaited()
+    gt_fetch.assert_not_awaited()
+
+    # Corrupt/nested manifest -> blacklists as invalid_image_manifest and clears queue
+    monkeypatch.setattr(
+        orchestrator,
+        "fetch_image_size_gb",
+        AsyncMock(side_effect=docker_hub.InvalidManifestError("nested")),
+    )
+    await orchestrator._run_single_spotcheck(_spotcheck_config(), object(), object(), target)
+    report.assert_awaited_once()
+    assert report.await_args.args[2] == "invalid_image_manifest"
+    remove.assert_awaited_once()
+
+
+def test_miner_and_checker_jobs_harden_pods_and_use_unique_ids():
     cfg = _spotcheck_config()
-    job = build_miner_job(
+    id1 = generate_spotcheck_id("5Miner", "chal-1")
+    id2 = generate_spotcheck_id("5Miner", "chal-1")
+    assert len(id1) == 12
+    assert id1 != id2
+
+    miner_job = build_miner_job(
         cfg,
-        spotcheck_id="abcd1234",
-        image_repo="ghcr.io/example/miner",
+        spotcheck_id=id1,
+        image_repo="org/miner",
         image_tag="v1",
         image_digest=VALID_DIGEST,
         miner_hotkey="5MinerHotkey1234567890",
     )
-
-    pod_spec = job.spec.template.spec
-    container = pod_spec.containers[0]
-    env_map = {e.name: e.value for e in container.env}
+    miner_pod = miner_job.spec.template.spec
+    miner_container = miner_pod.containers[0]
+    env_map = {e.name: e.value for e in miner_container.env}
 
     assert "SPOTCHECK_MODE" not in env_map
     assert env_map["NETUID"] == "44"
     assert env_map["VERIFY_ENABLED"] == "false"
     assert env_map["BLACKLIST_ENABLED"] == "false"
-    assert container.image == f"ghcr.io/example/miner@{VALID_DIGEST}"
-    assert container.image_pull_policy == "Always"
-    assert container.security_context.seccomp_profile.type == "RuntimeDefault"
-    assert pod_spec.automount_service_account_token is False
-    assert pod_spec.enable_service_links is False
+    assert miner_container.image == f"ghcr.io/org/miner@{VALID_DIGEST}"
+    assert miner_container.image_pull_policy == "Always"
+    assert miner_container.security_context.seccomp_profile.type == "RuntimeDefault"
+    assert miner_pod.automount_service_account_token is False
+    assert miner_pod.enable_service_links is False
 
-
-def test_checker_job_hardens_pod_and_disables_service_links():
-    cfg = _spotcheck_config()
-    job = build_checker_job(
+    checker_job = build_checker_job(
         cfg,
-        spotcheck_id="abcd1234",
+        spotcheck_id=id1,
         challenge_id="chal-1",
         video_url="http://video-proxy/v.mp4",
         ground_truth_json="[]",
         original_score=0.9,
         miner_hotkey="5MinerHotkey1234567890",
     )
+    checker_pod = checker_job.spec.template.spec
+    checker_container = checker_pod.containers[0]
 
-    pod_spec = job.spec.template.spec
-    container = pod_spec.containers[0]
-
-    assert pod_spec.automount_service_account_token is False
-    assert pod_spec.enable_service_links is False
-    assert container.security_context.allow_privilege_escalation is False
-    assert container.security_context.read_only_root_filesystem is True
-    assert container.security_context.capabilities.drop == ["ALL"]
-    assert container.security_context.seccomp_profile.type == "RuntimeDefault"
+    assert checker_pod.automount_service_account_token is False
+    assert checker_pod.enable_service_links is False
+    assert checker_container.security_context.run_as_non_root is True
+    assert checker_container.security_context.run_as_user == 1000
+    assert checker_container.security_context.allow_privilege_escalation is False
+    assert checker_container.security_context.read_only_root_filesystem is True
+    assert checker_container.security_context.capabilities.drop == ["ALL"]
+    assert checker_container.security_context.seccomp_profile.type == "RuntimeDefault"
 
 
 @pytest.mark.asyncio
-async def test_spotcheck_loop_falls_back_to_miner_digest_when_result_omits_it(
-    monkeypatch,
-):
+async def test_spotcheck_loop_skips_unpinned_results_and_normalizes_username(monkeypatch):
     from scorevision.validator.central.private_track import runner as pt_runner
     from scorevision.validator.central.private_track.registry import (
         RegisteredMiner as PrivateMiner,
@@ -317,10 +497,10 @@ async def test_spotcheck_loop_falls_back_to_miner_digest_when_result_omits_it(
         hotkey="5MinerHotkey0",
         ip="93.184.216.34",
         port=8000,
-        image_repo="ghcr.io/org/miner",
-        image_tag="v1",
-        image_digest=VALID_DIGEST,
-        commit_block=100,
+        image_repo="ghcr.io/alice/miner",
+        image_tag="v2",
+        image_digest=ALT_DIGEST,
+        commit_block=200,
     )
 
     monkeypatch.setattr(
@@ -343,16 +523,37 @@ async def test_spotcheck_loop_falls_back_to_miner_digest_when_result_omits_it(
         "_fetch_recent_results",
         AsyncMock(
             return_value=[
+                # Missing image_digest -> skip (never pair with newer miner digest)
                 {
                     "miner_hotkey": miner.hotkey,
-                    "challenge_id": "chal-99",
-                    "video_url": "https://scoredata.me/clip.mp4",
-                    "score": 0.75,
-                    "image_repo": "",
-                    "image_tag": "",
+                    "challenge_id": "chal-old",
+                    "video_url": "https://scoredata.me/old.mp4",
+                    "score": 0.90,
+                    "image_repo": "ghcr.io/alice/miner",
                     "image_digest": "",
                     "scoring_version": 1,
-                }
+                },
+                # Missing video_url/image_url -> must be skipped
+                {
+                    "miner_hotkey": miner.hotkey,
+                    "challenge_id": "chal-nourl",
+                    "video_url": "",
+                    "score": 0.85,
+                    "image_repo": "ghcr.io/alice/miner",
+                    "image_digest": VALID_DIGEST,
+                    "scoring_version": 1,
+                },
+                # Valid pinned result -> keep its own exact digest and username "alice"
+                {
+                    "miner_hotkey": miner.hotkey,
+                    "challenge_id": "chal-valid",
+                    "video_url": "https://scoredata.me/valid.mp4",
+                    "score": 0.75,
+                    "image_repo": "ghcr.io/alice/miner",
+                    "image_tag": "v1",
+                    "image_digest": VALID_DIGEST,
+                    "scoring_version": 1,
+                },
             ]
         ),
     )
@@ -368,6 +569,6 @@ async def test_spotcheck_loop_falls_back_to_miner_digest_when_result_omits_it(
         await pt_runner.spotcheck_loop()
 
     assert len(pushed) == 1
-    assert pushed[0].miner_image_repo == "ghcr.io/org/miner"
-    assert pushed[0].miner_image_tag == "v1"
+    assert pushed[0].challenge_id == "chal-valid"
+    assert pushed[0].miner_username == "alice"
     assert pushed[0].miner_image_digest == VALID_DIGEST

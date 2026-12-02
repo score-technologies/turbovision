@@ -9,6 +9,9 @@ GHCR_AUTH_URL = "https://ghcr.io/token"
 GHCR_REGISTRY_URL = "https://ghcr.io/v2"
 BYTES_PER_GB = 1024**3
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+IMAGE_REPO_RE = re.compile(
+    r"^(?:ghcr\.io/)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*$"
+)
 
 MANIFEST_ACCEPT = (
     "application/vnd.docker.distribution.manifest.v2+json, "
@@ -16,16 +19,42 @@ MANIFEST_ACCEPT = (
     "application/vnd.docker.distribution.manifest.list.v2+json, "
     "application/vnd.oci.image.index.v1+json"
 )
+MANIFEST_LIST_MEDIA_TYPES = frozenset(
+    {
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.index.v1+json",
+    }
+)
+MAX_MANIFEST_INDEX_DEPTH = 2
+
+
+class InvalidManifestError(ValueError):
+    """Raised when a container manifest or OCI index is malformed or unsafe."""
 
 
 def is_valid_image_digest(value: object) -> bool:
     return bool(IMAGE_DIGEST_RE.fullmatch(str(value or "")))
 
 
+def is_valid_image_repo(value: object) -> bool:
+    raw = str(value or "").strip()
+    if not raw or ".." in raw:
+        return False
+    return bool(IMAGE_REPO_RE.fullmatch(raw))
+
+
+def normalize_ghcr_repo(image_repo: str) -> str:
+    raw = str(image_repo or "").strip()
+    if not is_valid_image_repo(raw):
+        raise InvalidManifestError(f"invalid GHCR image repository: {image_repo!r}")
+    return raw.removeprefix("ghcr.io/")
+
+
 async def _get_auth_token(image_repo: str, ghcr_pat: str = "") -> str | None:
+    repo = normalize_ghcr_repo(image_repo)
     params = {
         "service": "ghcr.io",
-        "scope": f"repository:{image_repo}:pull",
+        "scope": f"repository:{repo}:pull",
     }
     auth = ("token", ghcr_pat) if ghcr_pat else None
     async with httpx.AsyncClient(timeout=15) as client:
@@ -36,14 +65,15 @@ async def _get_auth_token(image_repo: str, ghcr_pat: str = "") -> str | None:
 
 async def check_image_accessible(image_repo: str, reference: str, ghcr_pat: str = "") -> bool:
     try:
-        token = await _get_auth_token(image_repo, ghcr_pat=ghcr_pat)
+        repo = normalize_ghcr_repo(image_repo)
+        token = await _get_auth_token(repo, ghcr_pat=ghcr_pat)
         if not token:
             return False
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": MANIFEST_ACCEPT,
         }
-        url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{reference}"
+        url = f"{GHCR_REGISTRY_URL}/{repo}/manifests/{reference}"
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.head(url, headers=headers)
             return resp.status_code == 200
@@ -54,14 +84,15 @@ async def check_image_accessible(image_repo: str, reference: str, ghcr_pat: str 
 
 async def fetch_image_digest(image_repo: str, image_tag: str) -> str:
     try:
-        token = await _get_auth_token(image_repo)
+        repo = normalize_ghcr_repo(image_repo)
+        token = await _get_auth_token(repo)
         if not token:
             return ""
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": MANIFEST_ACCEPT,
         }
-        url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{image_tag}"
+        url = f"{GHCR_REGISTRY_URL}/{repo}/manifests/{image_tag}"
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.head(url, headers=headers)
             resp.raise_for_status()
@@ -72,11 +103,14 @@ async def fetch_image_digest(image_repo: str, image_tag: str) -> str:
 
 
 async def fetch_image_size_gb(image_repo: str, reference: str, ghcr_pat: str = "") -> float | None:
+    repo = normalize_ghcr_repo(image_repo)
     try:
-        token = await _get_auth_token(image_repo, ghcr_pat=ghcr_pat)
+        token = await _get_auth_token(repo, ghcr_pat=ghcr_pat)
         if not token:
             return None
-        return await _get_manifest_size(image_repo, reference, token)
+        return await _get_manifest_size(repo, reference, token)
+    except InvalidManifestError:
+        raise
     except Exception as exc:
         logger.warning("Failed to inspect image %s:%s: %s", image_repo, reference, exc)
         return None
@@ -84,24 +118,16 @@ async def fetch_image_size_gb(image_repo: str, reference: str, ghcr_pat: str = "
 
 def exceeds_size_limit(size_gb: float | None, max_gb: float) -> bool:
     if size_gb is None:
-        return False
+        return True
     return size_gb > max_gb
-
-
-MANIFEST_LIST_MEDIA_TYPES = frozenset(
-    {
-        "application/vnd.docker.distribution.manifest.list.v2+json",
-        "application/vnd.oci.image.index.v1+json",
-    }
-)
-MAX_MANIFEST_INDEX_DEPTH = 2
 
 
 async def _get_manifest_size(
     image_repo: str,
     reference: str,
     token: str,
-) -> float | None:
+) -> float:
+    repo = normalize_ghcr_repo(image_repo)
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": MANIFEST_ACCEPT,
@@ -109,7 +135,7 @@ async def _get_manifest_size(
     async with httpx.AsyncClient(timeout=15) as client:
         return await _fetch_manifest_size(
             client,
-            image_repo,
+            repo,
             reference,
             headers,
             depth=0,
@@ -123,11 +149,13 @@ async def _fetch_manifest_size(
     headers: dict[str, str],
     *,
     depth: int,
-) -> float | None:
+) -> float:
     url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{reference}"
     resp = await client.get(url, headers=headers)
     resp.raise_for_status()
     manifest = resp.json()
+    if not isinstance(manifest, dict):
+        raise InvalidManifestError(f"manifest for {image_repo}@{reference} is not a JSON object")
 
     is_index = manifest.get("mediaType") in MANIFEST_LIST_MEDIA_TYPES or (
         "manifests" in manifest and "layers" not in manifest
@@ -136,31 +164,29 @@ async def _fetch_manifest_size(
         return _sum_layer_sizes(manifest)
 
     if depth >= MAX_MANIFEST_INDEX_DEPTH:
-        logger.warning(
-            "Exceeded max manifest index nesting depth (%d) for %s:%s",
-            MAX_MANIFEST_INDEX_DEPTH,
-            image_repo,
-            reference,
+        raise InvalidManifestError(
+            f"manifest index nesting depth exceeded limit ({MAX_MANIFEST_INDEX_DEPTH})"
         )
-        return None
 
     target_digests = _select_child_manifest_digests(manifest)
     if not target_digests:
-        return None
+        raise InvalidManifestError(
+            f"manifest index for {image_repo}@{reference} has no resolvable child digests"
+        )
 
     child_sizes: list[float] = []
     for digest in target_digests:
-        size_gb = await _fetch_manifest_size(
-            client,
-            image_repo,
-            digest,
-            headers,
-            depth=depth + 1,
+        child_sizes.append(
+            await _fetch_manifest_size(
+                client,
+                image_repo,
+                digest,
+                headers,
+                depth=depth + 1,
+            )
         )
-        if size_gb is not None:
-            child_sizes.append(size_gb)
 
-    return max(child_sizes) if child_sizes else None
+    return max(child_sizes)
 
 
 def _is_attestation_descriptor(descriptor: dict) -> bool:
@@ -172,28 +198,56 @@ def _is_attestation_descriptor(descriptor: dict) -> bool:
 
 
 def _select_child_manifest_digests(index: dict) -> list[str]:
-    amd64_digest = _find_amd64_digest(index)
-    if amd64_digest:
-        return [amd64_digest]
+    raw_manifests = index.get("manifests")
+    if not isinstance(raw_manifests, list):
+        raise InvalidManifestError("manifest index 'manifests' field must be a list")
 
-    descriptors = [m for m in index.get("manifests", []) if m.get("digest")]
+    descriptors = [
+        m for m in raw_manifests if isinstance(m, dict) and is_valid_image_digest(m.get("digest"))
+    ]
     non_attestation = [m for m in descriptors if not _is_attestation_descriptor(m)]
+    amd64_digests = _find_amd64_digests(non_attestation)
+    if amd64_digests:
+        return amd64_digests
+
     chosen = non_attestation or descriptors
     return [str(m["digest"]) for m in chosen]
 
 
-def _find_amd64_digest(index: dict) -> str | None:
-    for m in index.get("manifests", []):
-        if _is_attestation_descriptor(m):
-            continue
+def _find_amd64_digests(descriptors: list[dict]) -> list[str]:
+    digests: list[str] = []
+    for m in descriptors:
         platform = m.get("platform") or {}
         if platform.get("architecture") == "amd64" and platform.get("os") == "linux":
-            return m.get("digest")
-    return None
+            digests.append(str(m["digest"]))
+    return digests
+
+
+def _validate_non_negative_int(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise InvalidManifestError(
+            f"manifest field {field_name!r} must be a non-negative integer (got {value!r})"
+        )
+    return value
 
 
 def _sum_layer_sizes(manifest: dict) -> float:
-    layers = manifest.get("layers", [])
-    total_bytes = sum(layer.get("size", 0) for layer in layers)
-    config_size = manifest.get("config", {}).get("size", 0)
+    layers = manifest.get("layers")
+    if not isinstance(layers, list) or not layers:
+        raise InvalidManifestError("image manifest must contain a non-empty layers list")
+
+    total_bytes = 0
+    for idx, layer in enumerate(layers):
+        if not isinstance(layer, dict):
+            raise InvalidManifestError(f"layer[{idx}] must be an object")
+        total_bytes += _validate_non_negative_int(layer.get("size"), f"layers[{idx}].size")
+
+    config = manifest.get("config")
+    config_size = 0
+    if config is not None:
+        if not isinstance(config, dict):
+            raise InvalidManifestError("manifest 'config' must be an object")
+        if "size" in config:
+            config_size = _validate_non_negative_int(config.get("size"), "config.size")
+
     return (total_bytes + config_size) / BYTES_PER_GB

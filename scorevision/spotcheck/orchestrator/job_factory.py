@@ -1,21 +1,32 @@
 import hashlib
+import secrets
 import time
 
 from kubernetes import client as k8s
 
 from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
-from scorevision.utils.docker_hub import is_valid_image_digest
+from scorevision.utils.docker_hub import (
+    is_valid_image_digest,
+    is_valid_image_repo,
+    normalize_ghcr_repo,
+)
 
 
 def generate_spotcheck_id(hotkey: str, challenge_id: str) -> str:
-    suffix = hashlib.sha256(f"{hotkey}-{challenge_id}-{time.time()}".encode()).hexdigest()[:8]
+    salt = secrets.token_hex(8)
+    suffix = hashlib.sha256(
+        f"{hotkey}-{challenge_id}-{time.time_ns()}-{salt}".encode()
+    ).hexdigest()[:12]
     return suffix
 
 
 def _build_image_reference(image_repo: str, image_tag: str, image_digest: str) -> str:
+    del image_tag
+    if not is_valid_image_repo(image_repo):
+        raise ValueError("a valid GHCR image repository is required")
     if not is_valid_image_digest(image_digest):
         raise ValueError("a valid sha256 image digest is required")
-    return f"{image_repo}@{image_digest}"
+    return f"ghcr.io/{normalize_ghcr_repo(image_repo)}@{image_digest}"
 
 
 def build_miner_job(
@@ -182,6 +193,8 @@ def build_checker_job(
             limits={"cpu": "2", "memory": "4Gi"},
         ),
         security_context=k8s.V1SecurityContext(
+            run_as_non_root=True,
+            run_as_user=1000,
             allow_privilege_escalation=False,
             read_only_root_filesystem=True,
             capabilities=k8s.V1Capabilities(drop=["ALL"]),
