@@ -10,7 +10,8 @@ GHCR_REGISTRY_URL = "https://ghcr.io/v2"
 BYTES_PER_GB = 1024**3
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 IMAGE_REPO_RE = re.compile(
-    r"^(?:ghcr\.io/)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*$"
+    r"^(?:ghcr\.io/)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})"
+    r"(?:/[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)+$"
 )
 
 MANIFEST_ACCEPT = (
@@ -152,14 +153,21 @@ async def _fetch_manifest_size(
 ) -> float:
     url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{reference}"
     resp = await client.get(url, headers=headers)
+    if resp.status_code in (400, 404, 405, 410):
+        raise InvalidManifestError(
+            f"manifest {image_repo}@{reference} returned permanent HTTP {resp.status_code}"
+        )
     resp.raise_for_status()
-    manifest = resp.json()
+    try:
+        manifest = resp.json()
+    except ValueError as exc:
+        raise InvalidManifestError(
+            f"manifest for {image_repo}@{reference} is not valid JSON"
+        ) from exc
     if not isinstance(manifest, dict):
         raise InvalidManifestError(f"manifest for {image_repo}@{reference} is not a JSON object")
 
-    is_index = manifest.get("mediaType") in MANIFEST_LIST_MEDIA_TYPES or (
-        "manifests" in manifest and "layers" not in manifest
-    )
+    is_index = manifest.get("mediaType") in MANIFEST_LIST_MEDIA_TYPES or "manifests" in manifest
     if not is_index:
         return _sum_layer_sizes(manifest)
 

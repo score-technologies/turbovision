@@ -1081,8 +1081,9 @@ async def spotcheck_loop() -> None:
                 if r.get("miner_hotkey") in registered_hotkeys
                 and _is_weight_eligible_result(r)
                 and is_valid_image_digest(r.get("image_digest"))
-                and is_valid_image_repo(r.get("image_repo") or registered_hotkeys[r["miner_hotkey"]].image_repo)
-                and bool(r.get("video_url") or r.get("image_url"))
+                and is_valid_image_repo(
+                    r.get("image_repo") or registered_hotkeys[r["miner_hotkey"]].image_repo
+                )
             ]
             if not eligible:
                 logger.info("No eligible miners with recent results for spot check")

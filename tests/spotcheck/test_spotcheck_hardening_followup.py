@@ -229,6 +229,7 @@ def test_parse_private_commitment_rejects_validator_role_non_dict_and_non_ghcr()
         "localhost:5000/org/repo",
         "ghcr.io/ghcr.io/org/repo",
         "ghcr.io/org/../escape",
+        "ghcr.io/org/.",
         "single-segment",
     ],
 )
@@ -380,7 +381,40 @@ async def test_oci_index_fail_closed_on_nested_depth_empty_index_and_negative_si
     with pytest.raises(docker_hub.InvalidManifestError):
         await docker_hub.fetch_image_size_gb("ghcr.io/org/negative", VALID_DIGEST)
 
-    # 4. exceeds_size_limit(None, ...) fails closed
+    # 4. Child manifest HTTP 404 -> raises InvalidManifestError (not transient None)
+    def _missing_child_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(VALID_DIGEST):
+            return httpx.Response(
+                200,
+                json={
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [{"digest": child_index_digest}],
+                },
+                request=request,
+            )
+        return httpx.Response(404, text="not found", request=request)
+
+    _make_client(_missing_child_handler)
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/org/missing-child", VALID_DIGEST)
+
+    # 5. Corrupt JSON -> raises InvalidManifestError
+    _make_client(lambda req: httpx.Response(200, content=b"{not-json", request=req))
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/org/corrupt", VALID_DIGEST)
+
+    # 6. Decoy "layers" alongside "manifests" without mediaType still treated as index
+    _make_client(
+        lambda req: httpx.Response(
+            200,
+            json={"manifests": [], "layers": [{"size": 1}]},
+            request=req,
+        )
+    )
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/org/decoy", VALID_DIGEST)
+
+    # 7. exceeds_size_limit(None, ...) fails closed
     assert docker_hub.exceeds_size_limit(None, 30.0) is True
 
 
@@ -533,21 +567,10 @@ async def test_spotcheck_loop_skips_unpinned_results_and_normalizes_username(mon
                     "image_digest": "",
                     "scoring_version": 1,
                 },
-                # Missing video_url/image_url -> must be skipped
+                # Stripped public R2 shard (no video_url) with valid digest -> accepted!
                 {
                     "miner_hotkey": miner.hotkey,
-                    "challenge_id": "chal-nourl",
-                    "video_url": "",
-                    "score": 0.85,
-                    "image_repo": "ghcr.io/alice/miner",
-                    "image_digest": VALID_DIGEST,
-                    "scoring_version": 1,
-                },
-                # Valid pinned result -> keep its own exact digest and username "alice"
-                {
-                    "miner_hotkey": miner.hotkey,
-                    "challenge_id": "chal-valid",
-                    "video_url": "https://scoredata.me/valid.mp4",
+                    "challenge_id": "chal-stripped",
                     "score": 0.75,
                     "image_repo": "ghcr.io/alice/miner",
                     "image_tag": "v1",
@@ -569,6 +592,7 @@ async def test_spotcheck_loop_skips_unpinned_results_and_normalizes_username(mon
         await pt_runner.spotcheck_loop()
 
     assert len(pushed) == 1
-    assert pushed[0].challenge_id == "chal-valid"
+    assert pushed[0].challenge_id == "chal-stripped"
+    assert pushed[0].challenge_url == ""
     assert pushed[0].miner_username == "alice"
     assert pushed[0].miner_image_digest == VALID_DIGEST
