@@ -414,7 +414,57 @@ async def test_oci_index_fail_closed_on_nested_depth_empty_index_and_negative_si
     with pytest.raises(docker_hub.InvalidManifestError):
         await docker_hub.fetch_image_size_gb("ghcr.io/org/decoy", VALID_DIGEST)
 
-    # 7. exceeds_size_limit(None, ...) fails closed
+    # 7. Attestation annotation on linux/amd64 descriptor CANNOT hide a 50 GB amd64 image
+    spoofed_amd64 = "sha256:" + "7" * 64
+    tiny_arm64 = "sha256:" + "8" * 64
+
+    def _spoofed_attestation_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(VALID_DIGEST):
+            return httpx.Response(
+                200,
+                json={
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "digest": spoofed_amd64,
+                            "size": 1024,
+                            "platform": {"architecture": "amd64", "os": "linux"},
+                            "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+                        },
+                        {
+                            "digest": tiny_arm64,
+                            "size": 512,
+                            "platform": {"architecture": "arm64", "os": "linux"},
+                        },
+                    ],
+                },
+                request=request,
+            )
+        if request.url.path.endswith(spoofed_amd64):
+            return httpx.Response(
+                200,
+                json={"layers": [{"size": 50 * docker_hub.BYTES_PER_GB}], "config": {"size": 1024}},
+                request=request,
+            )
+        raise AssertionError(f"Should have inspected spoofed amd64 first: {request.url}")
+
+    _make_client(_spoofed_attestation_handler)
+    spoof_size = await docker_hub.fetch_image_size_gb("ghcr.io/org/spoof-att", VALID_DIGEST)
+    assert spoof_size is not None and spoof_size > 49.9
+
+    # 8. Unhashable mediaType or non-dict platform/annotations -> InvalidManifestError (not None)
+    for bad_manifest in [
+        {"mediaType": [], "layers": [{"size": 10}]},
+        {"manifests": [{"digest": spoofed_amd64, "platform": "bad"}]},
+        {"manifests": [{"digest": spoofed_amd64, "annotations": ["bad"]}]},
+    ]:
+        _make_client(
+            lambda req, payload=bad_manifest: httpx.Response(200, json=payload, request=req)
+        )
+        with pytest.raises(docker_hub.InvalidManifestError):
+            await docker_hub.fetch_image_size_gb("ghcr.io/org/badtype", VALID_DIGEST)
+
+    # 9. exceeds_size_limit(None, ...) fails closed
     assert docker_hub.exceeds_size_limit(None, 30.0) is True
 
 

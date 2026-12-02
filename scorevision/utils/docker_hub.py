@@ -167,7 +167,13 @@ async def _fetch_manifest_size(
     if not isinstance(manifest, dict):
         raise InvalidManifestError(f"manifest for {image_repo}@{reference} is not a JSON object")
 
-    is_index = manifest.get("mediaType") in MANIFEST_LIST_MEDIA_TYPES or "manifests" in manifest
+    media_type = manifest.get("mediaType")
+    if media_type is not None and not isinstance(media_type, str):
+        raise InvalidManifestError(
+            f"manifest mediaType must be a string (got {type(media_type).__name__})"
+        )
+
+    is_index = media_type in MANIFEST_LIST_MEDIA_TYPES or "manifests" in manifest
     if not is_index:
         return _sum_layer_sizes(manifest)
 
@@ -197,12 +203,29 @@ async def _fetch_manifest_size(
     return max(child_sizes)
 
 
+def _get_optional_dict(obj: dict, field_name: str) -> dict:
+    val = obj.get(field_name)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise InvalidManifestError(
+            f"manifest descriptor field {field_name!r} must be an object (got {type(val).__name__})"
+        )
+    return val
+
+
 def _is_attestation_descriptor(descriptor: dict) -> bool:
-    annotations = descriptor.get("annotations") or {}
-    if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+    platform = _get_optional_dict(descriptor, "platform")
+    annotations = _get_optional_dict(descriptor, "annotations")
+    is_unknown_platform = (
+        platform.get("architecture") == "unknown" and platform.get("os") == "unknown"
+    )
+    if is_unknown_platform:
         return True
-    platform = descriptor.get("platform") or {}
-    return platform.get("architecture") == "unknown" and platform.get("os") == "unknown"
+    # Only skip attestation-manifest descriptors when they do NOT target an executable platform.
+    if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+        return not (platform.get("architecture") and platform.get("os"))
+    return False
 
 
 def _select_child_manifest_digests(index: dict) -> list[str]:
@@ -210,14 +233,21 @@ def _select_child_manifest_digests(index: dict) -> list[str]:
     if not isinstance(raw_manifests, list):
         raise InvalidManifestError("manifest index 'manifests' field must be a list")
 
-    descriptors = [
-        m for m in raw_manifests if isinstance(m, dict) and is_valid_image_digest(m.get("digest"))
-    ]
-    non_attestation = [m for m in descriptors if not _is_attestation_descriptor(m)]
-    amd64_digests = _find_amd64_digests(non_attestation)
+    descriptors: list[dict] = []
+    for m in raw_manifests:
+        if not isinstance(m, dict):
+            raise InvalidManifestError("manifest index entry must be an object")
+        _get_optional_dict(m, "platform")
+        _get_optional_dict(m, "annotations")
+        if is_valid_image_digest(m.get("digest")):
+            descriptors.append(m)
+
+    # Always inspect all linux/amd64 descriptors first regardless of annotations.
+    amd64_digests = _find_amd64_digests(descriptors)
     if amd64_digests:
         return amd64_digests
 
+    non_attestation = [m for m in descriptors if not _is_attestation_descriptor(m)]
     chosen = non_attestation or descriptors
     return [str(m["digest"]) for m in chosen]
 
@@ -225,7 +255,7 @@ def _select_child_manifest_digests(index: dict) -> list[str]:
 def _find_amd64_digests(descriptors: list[dict]) -> list[str]:
     digests: list[str] = []
     for m in descriptors:
-        platform = m.get("platform") or {}
+        platform = _get_optional_dict(m, "platform")
         if platform.get("architecture") == "amd64" and platform.get("os") == "linux":
             digests.append(str(m["digest"]))
     return digests
