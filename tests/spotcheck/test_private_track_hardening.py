@@ -351,6 +351,107 @@ def test_private_ranked_weights_honors_tiebreak_target_uid_coldkey_and_digest_de
 
 
 @pytest.mark.asyncio
+async def test_private_sequential_tiebreak_protects_rank2_and_rank3_from_clones(monkeypatch):
+    """Sequential tiebreak excludes Rank 2 clones (fresh coldkey + rebuilt digest) from podium."""
+    settings = SimpleNamespace(
+        SCOREVISION_NETUID=44,
+        SCOREVISION_MECHID=1,
+        VALIDATOR_FALLBACK_UID=6,
+        SCOREVISION_WINDOW_TIEBREAK_ENABLE=True,
+        SCOREVISION_WINDOW_K_PER_VALIDATOR=10,
+        SCOREVISION_WINDOW_DELTA_ABS=0.003,
+        SCOREVISION_WINDOW_DELTA_REL=0.03,
+    )
+    metagraph = SimpleNamespace(
+        hotkeys=["hk-r1", "hk-r2-orig", "hk-r2-clone", "hk-r3"],
+        coldkeys=["ck-1", "ck-2", "ck-2-sybil", "ck-3"],
+        axons=[SimpleNamespace(ip=f"93.184.216.{34 + i}", port=8000) for i in range(4)],
+        block_at_registration=[100, 100, 100, 100],
+    )
+
+    def _c(block: int, char: str):
+        return (
+            block,
+            json.dumps(
+                {
+                    "role": "miner",
+                    "track": "private",
+                    "element_id": "football",
+                    "image_repo": f"ghcr.io/org/m-{char}",
+                    "image_digest": "sha256:" + char * 64,
+                }
+            ),
+        )
+
+    class _FakeSubtensor:
+        async def metagraph(self, _netuid, mechid=None):
+            return metagraph
+
+        async def get_all_revealed_commitments(self, _netuid):
+            return {
+                "hk-r1": [_c(110, "a")],
+                "hk-r2-orig": [_c(120, "b")],
+                "hk-r2-clone": [_c(200, "c")],
+                "hk-r3": [_c(130, "d")],
+            }
+
+    async def _fake_dataset(*_args, **_kwargs):
+        score_map = {"hk-r1": 0.80, "hk-r2-orig": 0.600, "hk-r2-clone": 0.601, "hk-r3": 0.45}
+        for i in range(25):
+            for hk, sc in score_map.items():
+                yield {
+                    "payload": {
+                        "element_id": "football",
+                        "lane": "private",
+                        "block": 300 + i,
+                        "telemetry": {"miner": {"hotkey": hk}},
+                        "metrics": {"composite_score": sc},
+                    }
+                }
+
+    async def _fake_challenge_scores(**_kwargs):
+        return {
+            ("val", 0): deque([(f"c{i}", 0.80 + (i % 3) * 0.01, 300 + i) for i in range(25)]),
+            ("val", 1): deque([(f"c{i}", 0.600 + (i % 4) * 0.005, 300 + i) for i in range(25)]),
+            ("val", 2): deque([(f"c{i}", 0.601 + (i % 4) * 0.005, 300 + i) for i in range(25)]),
+            ("val", 3): deque([(f"c{i}", 0.45 + (i % 2) * 0.02, 300 + i) for i in range(25)]),
+        }
+
+    monkeypatch.setattr(winner_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(private_registry_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(winner_mod, "get_subtensor", AsyncMock(return_value=_FakeSubtensor()))
+    monkeypatch.setattr(
+        winner_mod,
+        "get_validator_indexes_from_chain",
+        AsyncMock(return_value={"val": "idx"}),
+    )
+    monkeypatch.setattr(winner_mod, "dataset_sv_multi", _fake_dataset)
+    monkeypatch.setattr(
+        winner_mod,
+        "collect_recent_challenge_scores_by_validator_miner",
+        _fake_challenge_scores,
+    )
+    monkeypatch.setattr(
+        private_registry_mod,
+        "fetch_inactive_miner_tuples",
+        AsyncMock(return_value=set()),
+    )
+
+    winner_uid, _scores, _meta, rows = await winner_mod.get_winner_for_element(
+        element_id="football",
+        current_window_id="block-330",
+        tail=500,
+        m_min=20,
+        lane="private",
+    )
+
+    assert winner_uid == 0
+    ranked = _ranked_private_rows(rows, min_samples=20, winner_uid=winner_uid)
+    # hk-r2-clone (uid 2) is defeated by hk-r2-orig (uid 1) AND excluded from Rank 3!
+    assert [(r["rank"], r["uid"]) for r in ranked] == [(1, 0), (2, 1), (3, 3)]
+
+
+@pytest.mark.asyncio
 async def test_spotcheck_runner_rejects_disjoint_and_accepts_reordered_soccer_preds(
     monkeypatch,
 ):

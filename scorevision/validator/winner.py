@@ -734,6 +734,8 @@ async def get_winner_for_element(
 
     winner_from_tiebreak_only_pool = False
     tiebreak_similar_uids: set[int] = set()
+    tiebreak_podium_uids: list[int] = []
+    tiebreak_clone_uids: set[int] = set()
     tiebreak_enabled_for_lane = bool(settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE)
     if tiebreak_enabled_for_lane:
         try:
@@ -893,6 +895,68 @@ async def get_winner_for_element(
                 )
                 winner_uid = final_uid
             winner_from_tiebreak_only_pool = winner_uid in tiebreak_only_uids
+            tiebreak_clone_uids.update(tiebreak_similar_uids - {winner_uid})
+
+            if normalized_lane == "private" and not winner_from_tiebreak_only_pool:
+                row_by_uid = {int(r["uid"]): r for r in sample_rows_all}
+                tiebreak_podium_uids.append(winner_uid)
+                excluded_podium = set(tiebreak_similar_uids) | {winner_uid}
+                used_cks: set[str] = set()
+                used_digests: set[str] = set()
+                r1 = row_by_uid.get(winner_uid)
+                if r1:
+                    if r1.get("coldkey"):
+                        used_cks.add(str(r1["coldkey"]))
+                    if r1.get("image_digest"):
+                        used_digests.add(str(r1["image_digest"]))
+
+                for _slot in range(2):
+                    rem_elig = [
+                        u
+                        for u in elig
+                        if u not in excluded_podium
+                        and abs(float(scores_by_miner.get(u, 0.0) or 0.0)) > zero_score_eps
+                        and (not row_by_uid.get(u, {}).get("coldkey") or str(row_by_uid[u]["coldkey"]) not in used_cks)
+                        and (not row_by_uid.get(u, {}).get("image_digest") or str(row_by_uid[u]["image_digest"]) not in used_digests)
+                    ]
+                    if not rem_elig:
+                        break
+                    prov_slot_uid = max(
+                        rem_elig,
+                        key=lambda u: (
+                            float(scores_by_miner[u]),
+                            int(cnt_by_miner.get(u, 0)),
+                            -int(u),
+                        ),
+                    )
+                    slot_candidates = (candidate_uids - excluded_podium) | {prov_slot_uid}
+                    slot_similar: set[int] = set()
+                    slot_winner = pick_winner_with_tiebreak(
+                        prov_slot_uid,
+                        uid_to_hk=uid_to_hk,
+                        recent_challenge_scores_by_miner=recent_challenge_scores_by_miner,
+                        historical_challenge_scores_by_miner=historical_challenge_scores_by_miner,
+                        challenge_blocks_by_miner=challenge_blocks_by_miner,
+                        current_window_id=current_window_id,
+                        historical_sample_size=challenge_batch_size,
+                        candidate_uids=slot_candidates,
+                        delta_abs=settings.SCOREVISION_WINDOW_DELTA_ABS,
+                        delta_rel=settings.SCOREVISION_WINDOW_DELTA_REL,
+                        first_commit_block_by_hk=first_commit_block_by_hk_tiebreak,
+                        min_common_challenges=8,
+                        similarity_threshold=similarity_threshold,
+                        out_similar_uids=slot_similar,
+                    )
+                    excluded_podium.update(slot_similar | {slot_winner, prov_slot_uid})
+                    tiebreak_clone_uids.update(slot_similar - {slot_winner})
+                    if slot_winner in scores_by_miner and slot_winner not in tiebreak_only_uids:
+                        tiebreak_podium_uids.append(slot_winner)
+                        sr = row_by_uid.get(slot_winner)
+                        if sr:
+                            if sr.get("coldkey"):
+                                used_cks.add(str(sr["coldkey"]))
+                            if sr.get("image_digest"):
+                                used_digests.add(str(sr["image_digest"]))
         except Exception as e:
             logger.warning(
                 "[window-tiebreak] Element=%s disabled due to error: %s", element_id, e
@@ -930,11 +994,14 @@ async def get_winner_for_element(
         winner_uid = TARGET_UID
         final_score = float(scores_by_miner.get(TARGET_UID, 0.0) or 0.0)
 
-    if len(tiebreak_similar_uids) > 1:
-        clone_uids = tiebreak_similar_uids - {winner_uid}
+    if tiebreak_clone_uids or tiebreak_podium_uids:
+        rank_by_uid = {uid: idx + 1 for idx, uid in enumerate(tiebreak_podium_uids)}
         for row in sample_rows_all:
-            if int(row.get("uid", -1)) in clone_uids:
+            ruid = int(row.get("uid", -1))
+            if ruid in tiebreak_clone_uids and ruid not in rank_by_uid:
                 row["tiebreak_clone"] = True
+            if ruid in rank_by_uid:
+                row["tiebreak_rank"] = rank_by_uid[ruid]
 
     CURRENT_WINNER.set(winner_uid)
     VALIDATOR_WINNER_SCORE.set(final_score)

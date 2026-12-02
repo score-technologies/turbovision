@@ -702,6 +702,14 @@ def _ranked_private_rows(
         if winner_idx > 0:
             sorted_rows.insert(0, sorted_rows.pop(winner_idx))
 
+    if any(row.get("tiebreak_rank") is not None for row in sorted_rows):
+        ranked_first = sorted(
+            [row for row in sorted_rows if row.get("tiebreak_rank") is not None],
+            key=lambda r: int(r["tiebreak_rank"]),
+        )
+        unranked_rest = [row for row in sorted_rows if row.get("tiebreak_rank") is None]
+        sorted_rows = ranked_first + unranked_rest
+
     enforce_non_empty_coldkey = dedupe_coldkeys and any(
         bool(str(r.get("coldkey") or "").strip()) for r in sorted_rows
     )
