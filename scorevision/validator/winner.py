@@ -389,14 +389,15 @@ async def get_winner_for_element(
     hk_to_uid = {
         hk: i for i, hk in enumerate(meta.hotkeys) if hk not in blacklisted_hotkeys
     }
+    valid_private_commitments: dict[str, tuple[int, dict]] = {}
     if normalized_lane == "private":
-        valid_commitments = await get_valid_private_commitments(
+        valid_private_commitments = await get_valid_private_commitments(
             subtensor, meta, blacklisted_hotkeys, element_id=element_id
         )
         hk_to_uid = {
             hk: uid
             for hk, uid in hk_to_uid.items()
-            if hk in valid_commitments and _has_challenge_axon(meta.axons[uid])
+            if hk in valid_private_commitments and _has_challenge_axon(meta.axons[uid])
         }
     uid_to_hk = {u: hk for hk, u in hk_to_uid.items()}
 
@@ -614,6 +615,7 @@ async def get_winner_for_element(
     if validator_hotkey_ss58:
         validator_uid = hk_to_uid.get(validator_hotkey_ss58)
 
+    meta_coldkeys = getattr(meta, "coldkeys", None)
     sample_rows_all: list[dict[str, float | int | str]] = []
     for uid, n in cnt_by_miner.items():
         if uid not in sums_by_miner:
@@ -629,6 +631,10 @@ async def get_winner_for_element(
             "avg_score": float(sums_by_miner[uid] / n),
             "n_challenges": int(n),
         }
+        if meta_coldkeys is not None and 0 <= int(uid) < len(meta_coldkeys):
+            coldkey = str(meta_coldkeys[int(uid)] or "").strip()
+            if coldkey:
+                row["coldkey"] = coldkey
         commit_block = _select_representative_commit_block(
             commit_blocks_by_uid.get(uid, Counter())
         )
@@ -701,9 +707,7 @@ async def get_winner_for_element(
     )
 
     winner_from_tiebreak_only_pool = False
-    tiebreak_enabled_for_lane = (
-        settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE and normalized_lane != "private"
-    )
+    tiebreak_enabled_for_lane = bool(settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE)
     if tiebreak_enabled_for_lane:
         try:
             similarity_threshold = tiebreak_threshold_for_profile(tiebreak_profile)
@@ -755,16 +759,19 @@ async def get_winner_for_element(
                     compliance_failure_tuples=compliance_failure_tuples,
                 )
             )
-            (
-                challenge_scores_by_validator_miner,
-                tiebreak_warmup_zeros_dropped,
-            ) = _apply_recent_commit_initial_zero_challenge_filter(
-                challenge_scores_by_validator_miner=challenge_scores_by_validator_miner,
-                uid_to_hk=uid_to_hk,
-                first_commit_block_by_hk=first_commit_block_by_hk,
-                max_block=max_observed_block,
-                recent_commit_blocks=recent_commit_blocks,
-            )
+            if normalized_lane != "private":
+                (
+                    challenge_scores_by_validator_miner,
+                    tiebreak_warmup_zeros_dropped,
+                ) = _apply_recent_commit_initial_zero_challenge_filter(
+                    challenge_scores_by_validator_miner=challenge_scores_by_validator_miner,
+                    uid_to_hk=uid_to_hk,
+                    first_commit_block_by_hk=first_commit_block_by_hk,
+                    max_block=max_observed_block,
+                    recent_commit_blocks=recent_commit_blocks,
+                )
+            else:
+                tiebreak_warmup_zeros_dropped = 0
             if tiebreak_warmup_zeros_dropped:
                 logger.info(
                     "[window-tiebreak] Element=%s | Dropped %d initial zero-score challenge rows",
@@ -799,23 +806,29 @@ async def get_winner_for_element(
                     len(tiebreak_only_uids),
                 )
 
-            first_commit_block_by_hk_tiebreak = await _first_commit_block_by_miner(
-                netuid,
-                element_id=element_id,
-                candidate_hotkeys={
-                    uid_to_hk[uid] for uid in candidate_uids if uid in uid_to_hk
-                },
-                backfill_allowed_hotkeys={
-                    uid_to_hk[uid]
-                    for uid in recent_challenge_scores_by_miner.keys()
-                    if uid in uid_to_hk
-                },
-                first_block=first_block,
-                expired_recovery_hotkeys=(
-                    unavailable_recoveries if normalized_lane == "public" else None
-                ),
-                index_keys_by_url=index_keys_by_url,
-            )
+            if normalized_lane == "private":
+                first_commit_block_by_hk_tiebreak = {
+                    hk: int(block)
+                    for hk, (block, _obj) in valid_private_commitments.items()
+                }
+            else:
+                first_commit_block_by_hk_tiebreak = await _first_commit_block_by_miner(
+                    netuid,
+                    element_id=element_id,
+                    candidate_hotkeys={
+                        uid_to_hk[uid] for uid in candidate_uids if uid in uid_to_hk
+                    },
+                    backfill_allowed_hotkeys={
+                        uid_to_hk[uid]
+                        for uid in recent_challenge_scores_by_miner.keys()
+                        if uid in uid_to_hk
+                    },
+                    first_block=first_block,
+                    expired_recovery_hotkeys=(
+                        unavailable_recoveries if normalized_lane == "public" else None
+                    ),
+                    index_keys_by_url=index_keys_by_url,
+                )
             candidate_uids.difference_update(
                 hk_to_uid[hk] for hk in unavailable_recoveries if hk in hk_to_uid
             )
@@ -847,10 +860,6 @@ async def get_winner_for_element(
             logger.warning(
                 "[window-tiebreak] Element=%s disabled due to error: %s", element_id, e
             )
-    elif normalized_lane == "private" and settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE:
-        logger.info(
-            "[window-tiebreak] Element=%s disabled for private lane", element_id
-        )
 
     logger.info(
         "Element=%s Window=%s | Winner uid=%d (after tiebreak) over last %d blocks",

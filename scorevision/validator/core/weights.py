@@ -672,19 +672,46 @@ def _ranked_private_rows(
     rows: list[dict[str, float | int | str]],
     *,
     min_samples: int,
+    winner_uid: int | None = None,
+    dedupe_coldkeys: bool = True,
 ) -> list[dict[str, float | int | str]]:
     positive_rows = [
         row
         for row in rows
         if abs(float(row.get("avg_score", 0.0) or 0.0)) > 1e-12
     ]
-    top_rows = _top_rows(
+    sorted_rows = _top_rows(
         positive_rows,
         min_samples=min_samples,
-        top_k=len(PRIVATE_TRACK_RANKED_WEIGHT_SHARES),
+        top_k=len(positive_rows),
     )
+    if winner_uid is not None:
+        winner_idx = next(
+            (
+                idx
+                for idx, row in enumerate(sorted_rows)
+                if int(row.get("uid", -1)) == int(winner_uid)
+            ),
+            None,
+        )
+        if winner_idx is not None and winner_idx > 0:
+            sorted_rows.insert(0, sorted_rows.pop(winner_idx))
+
+    selected_rows: list[dict[str, float | int | str]] = []
+    seen_coldkeys: set[str] = set()
+    for row in sorted_rows:
+        if dedupe_coldkeys:
+            coldkey = str(row.get("coldkey") or "").strip()
+            if coldkey:
+                if coldkey in seen_coldkeys:
+                    continue
+                seen_coldkeys.add(coldkey)
+        selected_rows.append(row)
+        if len(selected_rows) >= len(PRIVATE_TRACK_RANKED_WEIGHT_SHARES):
+            break
+
     ranked_rows: list[dict[str, float | int | str]] = []
-    for idx, row in enumerate(top_rows):
+    for idx, row in enumerate(selected_rows):
         ranked = dict(row)
         ranked["rank"] = idx + 1
         ranked["weight_share"] = PRIVATE_TRACK_RANKED_WEIGHT_SHARES[idx]
@@ -697,9 +724,18 @@ def _private_ranked_weight_allocations(
     *,
     elem_weight: float,
     min_samples: int,
+    winner_uid: int | None = None,
+    dedupe_coldkeys: bool = True,
 ) -> list[tuple[int, float, dict[str, float | int | str]]]:
     allocations: list[tuple[int, float, dict[str, float | int | str]]] = []
-    for idx, row in enumerate(_ranked_private_rows(rows, min_samples=min_samples)):
+    for idx, row in enumerate(
+        _ranked_private_rows(
+            rows,
+            min_samples=min_samples,
+            winner_uid=winner_uid,
+            dedupe_coldkeys=dedupe_coldkeys,
+        )
+    ):
         try:
             uid = int(row["uid"])
         except Exception:
@@ -1079,6 +1115,7 @@ async def weights_loop(
                                 sample_rows_all,
                                 elem_weight=float(elem_weight),
                                 min_samples=min_samples,
+                                winner_uid=winner_uid,
                             )
                             private_ranked_rows = [row for _uid, _share, row in ranked_allocations]
                             if ranked_allocations:

@@ -25,6 +25,8 @@ class SpotcheckConfig:
     max_spotchecks_per_run: int
     auth_token: str
     test_mode: bool
+    enable_network_policy: bool = True
+    disable_miner_auth: bool = True
 
 
 def load_config() -> SpotcheckConfig:
@@ -50,4 +52,8 @@ def load_config() -> SpotcheckConfig:
         max_spotchecks_per_run=int(os.environ.get("MAX_SPOTCHECKS_PER_RUN", "20")),
         auth_token=os.environ["SPOTCHECK_AUTH_TOKEN"],
         test_mode=os.environ.get("TEST_MODE", "").lower() in ("1", "true", "yes"),
+        enable_network_policy=os.environ.get("ENABLE_MINER_NETWORK_POLICY", "true").lower()
+        in ("1", "true", "yes"),
+        disable_miner_auth=os.environ.get("SPOTCHECK_DISABLE_MINER_AUTH", "true").lower()
+        in ("1", "true", "yes"),
     )

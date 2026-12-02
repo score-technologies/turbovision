@@ -8,9 +8,7 @@ from scorevision.utils.docker_hub import is_valid_image_digest
 
 
 def generate_spotcheck_id(hotkey: str, challenge_id: str) -> str:
-    suffix = hashlib.sha256(
-        f"{hotkey}-{challenge_id}-{time.time()}".encode()
-    ).hexdigest()[:8]
+    suffix = hashlib.sha256(f"{hotkey}-{challenge_id}-{time.time()}".encode()).hexdigest()[:8]
     return suffix
 
 
@@ -37,18 +35,21 @@ def build_miner_job(
         "miner-hotkey": miner_hotkey[:16],
     }
 
-    container = k8s.V1Container(
-        name="miner",
-        image=image_ref,
-        ports=[k8s.V1ContainerPort(container_port=8000)],
-        env=[
+    miner_env = [k8s.V1EnvVar(name="NETUID", value=str(cfg.netuid))]
+    if cfg.disable_miner_auth:
+        miner_env = [
             k8s.V1EnvVar(name="VERIFY_ENABLED", value="false"),
             k8s.V1EnvVar(name="BLACKLIST_ENABLED", value="false"),
             k8s.V1EnvVar(name="VERIFY", value="false"),
             k8s.V1EnvVar(name="BLACKLIST", value="false"),
-            k8s.V1EnvVar(name="NETUID", value=str(cfg.netuid)),
-            k8s.V1EnvVar(name="SPOTCHECK_MODE", value="true"),
-        ],
+            *miner_env,
+        ]
+
+    container = k8s.V1Container(
+        name="miner",
+        image=image_ref,
+        ports=[k8s.V1ContainerPort(container_port=8000)],
+        env=miner_env,
         resources=k8s.V1ResourceRequirements(
             requests={
                 "nvidia.com/gpu": "1",
@@ -118,6 +119,71 @@ def build_miner_job(
     )
 
 
+def build_miner_network_policy(
+    cfg: SpotcheckConfig,
+    spotcheck_id: str,
+) -> k8s.V1NetworkPolicy:
+    """Restrict untrusted miner pod ingress (checker only) and egress (video-proxy + DNS only)."""
+    return k8s.V1NetworkPolicy(
+        api_version="networking.k8s.io/v1",
+        kind="NetworkPolicy",
+        metadata=k8s.V1ObjectMeta(
+            name=f"spotcheck-miner-netpol-{spotcheck_id}",
+            namespace=cfg.namespace,
+            labels={
+                "app": "spotcheck",
+                "role": "miner-network-policy",
+                "spotcheck-id": spotcheck_id,
+            },
+        ),
+        spec=k8s.V1NetworkPolicySpec(
+            pod_selector=k8s.V1LabelSelector(
+                match_labels={"spotcheck-id": spotcheck_id, "role": "miner"},
+            ),
+            policy_types=["Ingress", "Egress"],
+            ingress=[
+                k8s.V1NetworkPolicyIngressRule(
+                    _from=[
+                        k8s.V1NetworkPolicyPeer(
+                            pod_selector=k8s.V1LabelSelector(
+                                match_labels={
+                                    "spotcheck-id": spotcheck_id,
+                                    "role": "checker",
+                                }
+                            ),
+                        )
+                    ],
+                    ports=[k8s.V1NetworkPolicyPort(protocol="TCP", port=8000)],
+                ),
+            ],
+            egress=[
+                k8s.V1NetworkPolicyEgressRule(
+                    to=[
+                        k8s.V1NetworkPolicyPeer(
+                            pod_selector=k8s.V1LabelSelector(match_labels={"app": "video-proxy"}),
+                        )
+                    ],
+                    ports=[k8s.V1NetworkPolicyPort(protocol="TCP", port=80)],
+                ),
+                k8s.V1NetworkPolicyEgressRule(
+                    to=[
+                        k8s.V1NetworkPolicyPeer(
+                            namespace_selector=k8s.V1LabelSelector(
+                                match_labels={"kubernetes.io/metadata.name": "kube-system"}
+                            ),
+                            pod_selector=k8s.V1LabelSelector(match_labels={"k8s-app": "kube-dns"}),
+                        )
+                    ],
+                    ports=[
+                        k8s.V1NetworkPolicyPort(protocol="UDP", port=53),
+                        k8s.V1NetworkPolicyPort(protocol="TCP", port=53),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+
 def build_miner_service(
     cfg: SpotcheckConfig,
     spotcheck_id: str,
@@ -150,6 +216,8 @@ def build_checker_job(
     ground_truth_json: str,
     original_score: float,
     miner_hotkey: str,
+    groundtruth_type: str = "",
+    original_predictions_json: str = "",
 ) -> k8s.V1Job:
     job_name = f"spotcheck-checker-{spotcheck_id}"
     miner_service_url = f"http://spotcheck-miner-{spotcheck_id}:8000"
@@ -160,23 +228,31 @@ def build_checker_job(
         "miner-hotkey": miner_hotkey[:16],
     }
 
+    checker_env = [
+        k8s.V1EnvVar(name="MINER_URL", value=miner_service_url),
+        k8s.V1EnvVar(name="CHALLENGE_ID", value=challenge_id),
+        k8s.V1EnvVar(name="VIDEO_URL", value=video_url),
+        k8s.V1EnvVar(name="GROUND_TRUTH_JSON", value=ground_truth_json),
+        k8s.V1EnvVar(name="ORIGINAL_SCORE", value=str(original_score)),
+        k8s.V1EnvVar(name="MINER_HOTKEY", value=miner_hotkey),
+        k8s.V1EnvVar(name="MATCH_THRESHOLD", value=cfg.match_threshold),
+        k8s.V1EnvVar(name="MINER_TIMEOUT_S", value=cfg.miner_timeout_s),
+        k8s.V1EnvVar(
+            name="ALLOWED_VIDEO_DOMAINS",
+            value=f"{cfg.allowed_video_domains},video-proxy",
+        ),
+    ]
+    if groundtruth_type:
+        checker_env.append(k8s.V1EnvVar(name="GROUNDTRUTH_TYPE", value=groundtruth_type))
+    if original_predictions_json:
+        checker_env.append(
+            k8s.V1EnvVar(name="ORIGINAL_PREDICTIONS_JSON", value=original_predictions_json)
+        )
+
     container = k8s.V1Container(
         name="checker",
         image=cfg.runner_image,
-        env=[
-            k8s.V1EnvVar(name="MINER_URL", value=miner_service_url),
-            k8s.V1EnvVar(name="CHALLENGE_ID", value=challenge_id),
-            k8s.V1EnvVar(name="VIDEO_URL", value=video_url),
-            k8s.V1EnvVar(name="GROUND_TRUTH_JSON", value=ground_truth_json),
-            k8s.V1EnvVar(name="ORIGINAL_SCORE", value=str(original_score)),
-            k8s.V1EnvVar(name="MINER_HOTKEY", value=miner_hotkey),
-            k8s.V1EnvVar(name="MATCH_THRESHOLD", value=cfg.match_threshold),
-            k8s.V1EnvVar(name="MINER_TIMEOUT_S", value=cfg.miner_timeout_s),
-            k8s.V1EnvVar(
-                name="ALLOWED_VIDEO_DOMAINS",
-                value=f"{cfg.allowed_video_domains},video-proxy",
-            ),
-        ],
+        env=checker_env,
         resources=k8s.V1ResourceRequirements(
             requests={"cpu": "1", "memory": "2Gi"},
             limits={"cpu": "2", "memory": "4Gi"},
