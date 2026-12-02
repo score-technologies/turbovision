@@ -875,3 +875,279 @@ def test_default_private_spotcheck_interval_is_thirty_minutes(monkeypatch):
         assert get_settings().PRIVATE_SPOTCHECK_INTERVAL_S == 1800
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_private_runner_persists_and_recovers_original_predictions_and_metadata(
+    monkeypatch,
+):
+    from scorevision.utils.r2 import R2Config
+    from scorevision.validator.central.private_track import runner as pt_runner
+    from scorevision.validator.central.private_track.challenges import Challenge
+    from scorevision.validator.central.private_track.registry import RegisteredMiner
+
+    # 1. _strip_for_public_shard preserves cricket_delivery & tcg_grading, keeps soccer unchanged
+    assert pt_runner._strip_for_public_shard(
+        {
+            "score": 0.82,
+            "challenge_id": "c-cricket",
+            "miner_hotkey": "hk-1",
+            "element_id": "manako/DetectCricketDelivery",
+            "groundtruth_type": "cricket_delivery",
+        }
+    ) == {
+        "score": 0.82,
+        "challenge_id": "c-cricket",
+        "miner_hotkey": "hk-1",
+        "element_id": "manako/DetectCricketDelivery",
+        "groundtruth_type": "cricket_delivery",
+    }
+    assert pt_runner._strip_for_public_shard(
+        {
+            "score": 0.82,
+            "challenge_id": "c-soccer",
+            "miner_hotkey": "hk-1",
+            "element_id": "manako/DetectFootballEvent",
+            "groundtruth_type": "soccer_action",
+        }
+    ) == {
+        "score": 0.82,
+        "challenge_id": "c-soccer",
+        "miner_hotkey": "hk-1",
+    }
+
+    # 2. _upload_private_response_blob stores groundtruth_type, pillar_weights, image_url & empty []
+    stored_objects: dict[str, bytes] = {}
+
+    class _FakeBody:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        async def read(self) -> bytes:
+            return self._data
+
+    class _FakeS3Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def put_object(self, Bucket, Key, Body, ContentType=None):
+            stored_objects[Key] = Body.encode("utf-8") if isinstance(Body, str) else Body
+
+        async def get_object(self, Bucket, Key):
+            if Key not in stored_objects:
+                raise KeyError(Key)
+            return {"Body": _FakeBody(stored_objects[Key])}
+
+        async def list_objects_v2(self, Bucket, Prefix="", Delimiter="/", MaxKeys=1000):
+            prefixes: set[str] = set()
+            for key in stored_objects:
+                if not key.startswith(Prefix):
+                    continue
+                rest = key[len(Prefix) :]
+                if Delimiter in rest:
+                    prefixes.add(Prefix + rest.split(Delimiter, 1)[0] + Delimiter)
+            return {"CommonPrefixes": [{"Prefix": p} for p in sorted(prefixes)]}
+
+    r2_cfg = R2Config(
+        bucket="priv-bucket",
+        account_id="acct",
+        access_key_id="ak",
+        secret_access_key="sk",
+        concurrency=1,
+    )
+    fake_settings = SimpleNamespace(PRIVATE_RESPONSES_R2_PREFIX="private_responses")
+    monkeypatch.setattr(pt_runner, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(pt_runner, "_private_responses_r2_config", lambda: r2_cfg)
+    monkeypatch.setattr(pt_runner, "_private_responses_read_r2_config", lambda: r2_cfg)
+    monkeypatch.setattr(pt_runner, "create_s3_client", lambda *_a, **_kw: _FakeS3Client())
+
+    miner_old = RegisteredMiner(
+        uid=7,
+        hotkey="5MinerHK",
+        ip="93.184.216.34",
+        port=8000,
+        image_repo="ghcr.io/org/miner",
+        image_tag="v1",
+        image_digest=VALID_DIGEST,
+        commit_block=1000,
+    )
+    tcg_challenge = Challenge(
+        challenge_id="chal-tcg-1",
+        video_url=None,
+        image_url="https://scoredata.me/card.jpg",
+        ground_truth=TCGGradingPrediction(
+            Header=TCGGradingHeader(card_grade=9),
+            Grading_Features=TCGGradingFeatures(
+                subgrade_surface=9,
+                subgrade_centering=10,
+                subgrade_edges=9,
+                subgrade_corners=9,
+            ),
+        ),
+        groundtruth_type="tcg_grading",
+    )
+    tcg_preds = [tcg_challenge.ground_truth.model_dump(mode="json")]
+    uploaded_key = await pt_runner._upload_private_response_blob(
+        element_id="manako/TCGGrading",
+        miner=miner_old,
+        challenge=tcg_challenge,
+        block=2000,
+        response_predictions=tcg_preds,
+        pillar_weights={"tcg_grading": 1.0},
+    )
+    assert uploaded_key is not None
+    assert (
+        await pt_runner._upload_private_response_blob(
+            element_id="manako/DetectFootballEvent",
+            miner=miner_old,
+            challenge=Challenge(
+                challenge_id="chal-soccer-empty",
+                video_url="https://scoredata.me/s.mp4",
+                ground_truth=[],
+                groundtruth_type="soccer_action",
+            ),
+            block=2001,
+            response_predictions=[],
+            pillar_weights={"soccer_action": 1.0},
+        )
+        is not None
+    )
+    assert (
+        await pt_runner._upload_private_response_blob(
+            element_id="manako/DetectFootballEvent",
+            miner=miner_old,
+            challenge=tcg_challenge,
+            block=2002,
+            response_predictions=None,
+        )
+        is None
+    )
+
+    # 3. Even after miner upgrades commit_block (1000 -> 3000) and public shard stripped element_id/URL,
+    #    _fetch_private_response_blob + _build_pending_spotcheck recover full metadata & predictions!
+    miner_upgraded = RegisteredMiner(
+        uid=7,
+        hotkey="5MinerHK",
+        ip="93.184.216.34",
+        port=8000,
+        image_repo="ghcr.io/org/miner",
+        image_tag="v2",
+        image_digest=ALT_DIGEST,
+        commit_block=3000,
+    )
+    stripped_tcg_row = {
+        "challenge_id": "chal-tcg-1",
+        "miner_hotkey": "5MinerHK",
+        "block": 2000,
+        "score": 0.95,
+        "image_repo": "ghcr.io/org/miner",
+        "image_tag": "v1",
+        "image_digest": VALID_DIGEST,
+        "scoring_version": 3,
+        "element_id": "manako/TCGGrading",
+        "groundtruth_type": "tcg_grading",
+    }
+    tcg_blob = await pt_runner._fetch_private_response_blob(stripped_tcg_row, miner_upgraded)
+    assert tcg_blob is not None
+    pending_tcg = pt_runner._build_pending_spotcheck(
+        stripped_tcg_row, miner_upgraded, "5Coldkey", response_blob=tcg_blob
+    )
+    assert pending_tcg.groundtruth_type == "tcg_grading"
+    assert pending_tcg.challenge_url == "https://scoredata.me/card.jpg"
+    assert pending_tcg.pillar_weights == {"tcg_grading": 1.0}
+    assert pending_tcg.original_predictions == tcg_preds
+
+    # Stripped soccer row (no element_id, no groundtruth_type, no video_url) also recovers cleanly
+    stripped_soccer_row = {
+        "challenge_id": "chal-soccer-empty",
+        "miner_hotkey": "5MinerHK",
+        "block": 2001,
+        "score": 0.0,
+        "image_repo": "ghcr.io/org/miner",
+        "image_tag": "v1",
+        "image_digest": VALID_DIGEST,
+        "scoring_version": 3,
+    }
+    soccer_blob = await pt_runner._fetch_private_response_blob(
+        stripped_soccer_row, miner_upgraded
+    )
+    assert soccer_blob is not None
+    pending_soccer = pt_runner._build_pending_spotcheck(
+        stripped_soccer_row, miner_upgraded, "5Coldkey", response_blob=soccer_blob
+    )
+    assert pending_soccer.groundtruth_type == "soccer_action"
+    assert pending_soccer.challenge_url == "https://scoredata.me/s.mp4"
+    assert pending_soccer.pillar_weights == {"soccer_action": 1.0}
+    assert pending_soccer.original_predictions == []
+
+
+@pytest.mark.asyncio
+async def test_pending_client_handles_null_gt_type_and_checker_job_enforces_signing_and_tcg_env(
+    monkeypatch,
+):
+    from scorevision.spotcheck.orchestrator import pending_spotcheck_client
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "miner_hotkey": "5Miner",
+                    "miner_image_repo": "ghcr.io/org/miner",
+                    "miner_image_tag": "v1",
+                    "miner_image_digest": VALID_DIGEST,
+                    "scoring_version": 3,
+                    "challenge_id": "chal-null-gt",
+                    "challenge_url": "https://scoredata.me/card.jpg",
+                    "original_score": 0.9,
+                    "groundtruth_type": None,
+                    "pillar_weights": {"tcg_grading": 1.0},
+                    "original_predictions": [{"Header": {"card_grade": 9}}],
+                }
+            ],
+            request=request,
+        )
+
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        pending_spotcheck_client.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            *args, transport=httpx.MockTransport(_handler), **kwargs
+        ),
+    )
+    targets = await pending_spotcheck_client.fetch_pending_spotchecks("https://api.example", "tok")
+    assert len(targets) == 1
+    assert targets[0]["groundtruth_type"] == ""
+    assert targets[0]["pillar_weights"] == {"tcg_grading": 1.0}
+    assert targets[0]["original_predictions"] == [{"Header": {"card_grade": 9}}]
+
+    with pytest.raises(ValueError, match="signing_secret_name"):
+        job_factory.build_checker_job(
+            _spotcheck_config(disable_miner_auth=False, signing_secret_name=""),
+            spotcheck_id="abcd1234",
+            challenge_id="c1",
+            video_url="http://video-proxy/card.jpg",
+            ground_truth_json="{}",
+            original_score=0.9,
+            miner_hotkey="5Miner",
+        )
+
+    checker_job = job_factory.build_checker_job(
+        _spotcheck_config(disable_miner_auth=False, signing_secret_name="spotcheck-signer"),
+        spotcheck_id="abcd1234",
+        challenge_id="c1",
+        video_url="http://video-proxy/card.jpg",
+        ground_truth_json="{}",
+        original_score=0.9,
+        miner_hotkey="5Miner",
+        groundtruth_type="tcg_grading",
+    )
+    env_map = {e.name: e for e in checker_job.spec.template.spec.containers[0].env}
+    assert env_map["GROUNDTRUTH_TYPE"].value == "tcg_grading"
+    assert env_map["IMAGE_URL"].value == "http://video-proxy/card.jpg"
+    assert env_map["SPOTCHECK_SIGNING_SEED"].value_from.secret_key_ref.name == "spotcheck-signer"
+    assert env_map["SPOTCHECK_SIGNING_SEED"].value_from.secret_key_ref.key == "seed"

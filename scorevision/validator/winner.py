@@ -910,7 +910,7 @@ async def get_winner_for_element(
                     if r1.get("image_digest"):
                         used_digests.add(str(r1["image_digest"]))
 
-                for _slot in range(2):
+                while len(tiebreak_podium_uids) < 3:
                     rem_elig = [
                         u
                         for u in elig
@@ -949,14 +949,20 @@ async def get_winner_for_element(
                     )
                     excluded_podium.update(slot_similar | {slot_winner, prov_slot_uid})
                     tiebreak_clone_uids.update(slot_similar - {slot_winner})
-                    if slot_winner in scores_by_miner and slot_winner not in tiebreak_only_uids:
+                    sr = row_by_uid.get(slot_winner)
+                    sr_ck = str(sr.get("coldkey") or "") if sr else ""
+                    sr_dg = str(sr.get("image_digest") or "") if sr else ""
+                    if (
+                        slot_winner in scores_by_miner
+                        and slot_winner not in tiebreak_only_uids
+                        and (not sr_ck or sr_ck not in used_cks)
+                        and (not sr_dg or sr_dg not in used_digests)
+                    ):
                         tiebreak_podium_uids.append(slot_winner)
-                        sr = row_by_uid.get(slot_winner)
-                        if sr:
-                            if sr.get("coldkey"):
-                                used_cks.add(str(sr["coldkey"]))
-                            if sr.get("image_digest"):
-                                used_digests.add(str(sr["image_digest"]))
+                        if sr_ck:
+                            used_cks.add(sr_ck)
+                        if sr_dg:
+                            used_digests.add(sr_dg)
         except Exception as e:
             logger.warning(
                 "[window-tiebreak] Element=%s disabled due to error: %s", element_id, e

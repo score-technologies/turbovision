@@ -7,17 +7,17 @@ import bittensor as bt
 
 from scorevision.utils.bittensor_commitments import get_all_revealed_commitments
 from scorevision.utils.docker_hub import is_valid_image_digest
-
-_VALID_PRIVATE_IMAGE_REPO_RE = re.compile(
-    r"^(?:ghcr\.io/)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})"
-    r"(?:/[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)+$"
-)
 from scorevision.utils.inactive_miners import (
     InactiveMinerTuple,
     fetch_inactive_miner_tuples,
     is_inactive_miner_tuple,
 )
 from scorevision.utils.settings import get_settings
+
+_VALID_PRIVATE_IMAGE_REPO_RE = re.compile(
+    r"^(?:ghcr\.io/)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})"
+    r"(?:/[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)+$"
+)
 
 logger = logging.getLogger(__name__)
 

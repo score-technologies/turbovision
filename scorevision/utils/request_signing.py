@@ -41,7 +41,7 @@ def build_fiber_signed_headers(
     nonce = f"{time.time_ns()}_{secrets.token_hex(4)}"
     payload_hash = hashlib.sha256(payload_bytes).hexdigest()
     message = f"{nonce}:{miner_hotkey}:{payload_hash}"
-    signature = f"0x{keypair.sign(message).hex()}"
+    signature = f"0x{keypair.sign(message.encode('utf-8')).hex()}"
 
     return {
         "X-Validator-Hotkey": keypair.ss58_address,

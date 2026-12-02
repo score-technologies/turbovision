@@ -265,6 +265,9 @@ def build_checker_job(
     pillar_weights_json: str = "",
     payload_configmap_name: str = "",
 ) -> k8s.V1Job:
+    if not cfg.disable_miner_auth and not cfg.signing_secret_name:
+        raise ValueError("signing_secret_name must be configured when disable_miner_auth is False")
+
     job_name = f"spotcheck-checker-{spotcheck_id}"
     miner_service_url = f"http://spotcheck-miner-{spotcheck_id}:8000"
     labels = {
@@ -334,6 +337,8 @@ def build_checker_job(
 
     if groundtruth_type:
         checker_env.append(k8s.V1EnvVar(name="GROUNDTRUTH_TYPE", value=groundtruth_type))
+        if groundtruth_type.strip().lower() == "tcg_grading":
+            checker_env.append(k8s.V1EnvVar(name="IMAGE_URL", value=video_url))
     if pillar_weights_json:
         checker_env.append(k8s.V1EnvVar(name="PILLAR_WEIGHTS_JSON", value=pillar_weights_json))
     if cfg.signing_secret_name:
