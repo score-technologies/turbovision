@@ -1,14 +1,17 @@
 import json
 import logging
 from dataclasses import dataclass
+
 import bittensor as bt
+
+from scorevision.utils.bittensor_commitments import get_all_revealed_commitments
+from scorevision.utils.docker_hub import is_valid_image_digest
 from scorevision.utils.inactive_miners import (
     InactiveMinerTuple,
     fetch_inactive_miner_tuples,
     is_inactive_miner_tuple,
 )
 from scorevision.utils.settings import get_settings
-from scorevision.utils.bittensor_commitments import get_all_revealed_commitments
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +54,9 @@ def _pick_latest_private_commit_for_element(
 
         committed_element_id = obj.get("element_id")
         committed_element_id = (
-            str(committed_element_id).strip() if committed_element_id is not None else None
+            str(committed_element_id).strip()
+            if committed_element_id is not None
+            else None
         )
         if wanted is not None and committed_element_id != wanted:
             continue
@@ -97,6 +102,15 @@ async def get_valid_private_commitments(
 
         block, obj = _pick_latest_private_commit_for_element(commitment, element_id)
         if obj is None or block is None:
+            continue
+        image_digest = str(obj.get("image_digest") or "")
+        if not is_valid_image_digest(image_digest):
+            logger.info(
+                "Private registry ignored hotkey=%s element_id=%s: "
+                "invalid image digest",
+                hotkey,
+                element_id,
+            )
             continue
         if block < int(metagraph.block_at_registration[uid]):
             logger.info(
@@ -151,16 +165,18 @@ async def get_registered_miners(
         image_tag = str(obj.get("image_tag") or "")
         image_digest = str(obj.get("image_digest") or "")
 
-        miners.append(RegisteredMiner(
-            uid=uid,
-            hotkey=hotkey,
-            ip=axon.ip,
-            port=int(axon.port),
-            image_repo=image_repo,
-            image_tag=image_tag,
-            image_digest=image_digest,
-            commit_block=int(block),
-        ))
+        miners.append(
+            RegisteredMiner(
+                uid=uid,
+                hotkey=hotkey,
+                ip=axon.ip,
+                port=int(axon.port),
+                image_repo=image_repo,
+                image_tag=image_tag,
+                image_digest=image_digest,
+                commit_block=int(block),
+            )
+        )
 
     logger.info("Found %d registered private track miners", len(miners))
     return miners

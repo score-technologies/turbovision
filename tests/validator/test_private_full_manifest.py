@@ -19,7 +19,6 @@ from scorevision.validator.central.private_track.runner import (
 )
 from scorevision.validator.central.scheduling import extract_element_tempos
 
-
 MANIFEST_PATH = (
     Path(__file__).parents[1]
     / "test_data"
@@ -59,11 +58,11 @@ def _miner() -> RegisteredMiner:
     return RegisteredMiner(
         uid=12,
         hotkey="hk-tcg",
-        ip="127.0.0.1",
+        ip="93.184.216.34",
         port=8000,
         image_repo="org/tcg-miner",
         image_tag="v1",
-        image_digest="sha256:tcg",
+        image_digest="sha256:" + "a" * 64,
         commit_block=8188200,
     )
 
@@ -73,7 +72,9 @@ def _streaming_response(payload: dict, *, content_length: int | None = None):
     response = Mock()
     response.status_code = 200
     response.headers = {
-        "content-length": str(content_length if content_length is not None else len(body))
+        "content-length": str(
+            content_length if content_length is not None else len(body)
+        )
     }
     response.request = httpx.Request("POST", "http://127.0.0.1:8000/challenge")
 
@@ -272,13 +273,17 @@ def test_full_manifest_loads_all_private_groundtruth_and_pillar_pairs():
     }
     assert set(private_elements) == set(PRIVATE_ELEMENT_CONFIG)
 
-    for element_id, (groundtruth_type, pillar, weight) in PRIVATE_ELEMENT_CONFIG.items():
+    for element_id, (
+        groundtruth_type,
+        pillar,
+        weight,
+    ) in PRIVATE_ELEMENT_CONFIG.items():
         element = private_elements[element_id]
         assert element.groundtruth_type.value == groundtruth_type
         assert element.metrics is not None
-        assert {
-            key.value: value for key, value in element.metrics.pillars.items()
-        } == {pillar: 1.0}
+        assert {key.value: value for key, value in element.metrics.pillars.items()} == {
+            pillar: 1.0
+        }
         assert element.weight == weight
         assert element.window_block == 300
         assert element.eval_window == 4

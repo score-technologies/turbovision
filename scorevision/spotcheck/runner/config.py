@@ -1,6 +1,7 @@
 import json
 import os
 from dataclasses import dataclass
+
 from scorevision.utils.schemas import FramePrediction
 
 
@@ -25,13 +26,12 @@ def load_config() -> RunnerConfig:
         challenge_id=os.environ["CHALLENGE_ID"],
         video_url=os.environ["VIDEO_URL"],
         ground_truth=[
-            FramePrediction(**gt)
-            for gt in json.loads(os.environ["GROUND_TRUTH_JSON"])
+            FramePrediction(**gt) for gt in json.loads(os.environ["GROUND_TRUTH_JSON"])
         ],
         original_score=float(os.environ["ORIGINAL_SCORE"]),
         miner_hotkey=os.environ["MINER_HOTKEY"],
         match_threshold=float(os.environ.get("MATCH_THRESHOLD", "0.98")),
-        miner_timeout_s=float(os.environ.get("MINER_TIMEOUT_S", "120")),
+        miner_timeout_s=float(os.environ.get("MINER_TIMEOUT_S", "30")),
         allowed_video_domains=allowed,
         miner_url=os.environ.get("MINER_URL", "http://localhost:8000"),
     )

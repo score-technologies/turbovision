@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from ipaddress import ip_address
 from time import perf_counter
 
 import httpx
@@ -65,13 +66,41 @@ class ChallengeAttempt:
     timed_out: bool
 
 
+def _miner_challenge_url(miner: RegisteredMiner) -> str:
+    try:
+        address = ip_address(str(miner.ip))
+    except ValueError as exc:
+        raise ValueError("miner axon IP must be a literal public IP address") from exc
+
+    if not address.is_global:
+        raise ValueError("miner axon IP must be globally routable")
+
+    port = int(miner.port)
+    if not 1 <= port <= 65535:
+        raise ValueError("miner axon port must be between 1 and 65535")
+
+    return str(
+        httpx.URL(scheme="http", host=address.compressed, port=port, path="/challenge")
+    )
+
+
 async def send_challenge(
     miner: RegisteredMiner,
     challenge: Challenge,
     hotkey,
     timeout: float = 30.0,
 ) -> ChallengeAttempt:
-    url = f"http://{miner.ip}:{miner.port}/challenge"
+    start = perf_counter()
+    try:
+        url = _miner_challenge_url(miner)
+    except (TypeError, ValueError) as exc:
+        logger.warning("Rejected unsafe miner axon for %s: %s", miner.hotkey, exc)
+        return ChallengeAttempt(
+            response=None,
+            elapsed_s=perf_counter() - start,
+            timed_out=True,
+        )
+
     request = ChallengeRequest(
         challenge_id=challenge.challenge_id,
         video_url=challenge.video_url,
@@ -79,8 +108,6 @@ async def send_challenge(
         frames=challenge.payload_frames,
     )
     excluded_fields = {"image_url"} if request.image_url is None else set()
-    start = perf_counter()
-
     try:
         payload_bytes = request.model_dump_json(exclude=excluded_fields).encode()
         headers = build_signed_headers(
@@ -158,6 +185,21 @@ async def send_challenge(
                     type(exc).__name__,
                 )
                 raise
+
+            if parsed_response.challenge_id != challenge.challenge_id:
+                logger.warning(
+                    "Challenge response rejected hotkey=%s "
+                    "outcome=challenge_id_mismatch "
+                    "expected=%s received=%s",
+                    miner.hotkey,
+                    challenge.challenge_id,
+                    parsed_response.challenge_id,
+                )
+                return ChallengeAttempt(
+                    response=None,
+                    elapsed_s=http_elapsed_s,
+                    timed_out=True,
+                )
 
             validation_ms = (perf_counter() - validation_started) * 1000.0
             diagnostic_log = (

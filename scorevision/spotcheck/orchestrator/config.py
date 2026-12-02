@@ -35,7 +35,7 @@ def load_config() -> SpotcheckConfig:
         ghcr_token=os.environ.get("GHCR_TOKEN", ""),
         runner_image_secret=os.environ.get("RUNNER_IMAGE_SECRET", "manakoai-registry"),
         match_threshold=os.environ.get("MATCH_THRESHOLD", "0.98"),
-        miner_timeout_s=os.environ.get("MINER_TIMEOUT_S", "120"),
+        miner_timeout_s=os.environ.get("MINER_TIMEOUT_S", "30"),
         job_active_deadline_s=int(os.environ.get("JOB_ACTIVE_DEADLINE_S", "600")),
         job_ttl_after_finished_s=int(os.environ.get("JOB_TTL_AFTER_FINISHED_S", "300")),
         spotcheck_api_url=os.environ["SPOTCHECK_API_URL"],

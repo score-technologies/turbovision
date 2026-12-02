@@ -1,7 +1,10 @@
 import hashlib
 import time
+
 from kubernetes import client as k8s
+
 from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
+from scorevision.utils.docker_hub import is_valid_image_digest
 
 
 def generate_spotcheck_id(hotkey: str, challenge_id: str) -> str:
@@ -12,9 +15,9 @@ def generate_spotcheck_id(hotkey: str, challenge_id: str) -> str:
 
 
 def _build_image_reference(image_repo: str, image_tag: str, image_digest: str) -> str:
-    if image_digest:
-        return f"{image_repo}@{image_digest}"
-    return f"{image_repo}:{image_tag}"
+    if not is_valid_image_digest(image_digest):
+        raise ValueError("a valid sha256 image digest is required")
+    return f"{image_repo}@{image_digest}"
 
 
 def build_miner_job(
@@ -81,11 +84,14 @@ def build_miner_job(
         image_pull_secrets=[k8s.V1LocalObjectReference(name=cfg.ghcr_secret)],
         tolerations=[
             k8s.V1Toleration(
-                key="spotcheck-gpu", operator="Equal",
-                value="true", effect="NoSchedule",
+                key="spotcheck-gpu",
+                operator="Equal",
+                value="true",
+                effect="NoSchedule",
             ),
             k8s.V1Toleration(
-                key="nvidia.com/gpu", operator="Exists",
+                key="nvidia.com/gpu",
+                operator="Exists",
                 effect="NoSchedule",
             ),
         ],
@@ -166,7 +172,10 @@ def build_checker_job(
             k8s.V1EnvVar(name="MINER_HOTKEY", value=miner_hotkey),
             k8s.V1EnvVar(name="MATCH_THRESHOLD", value=cfg.match_threshold),
             k8s.V1EnvVar(name="MINER_TIMEOUT_S", value=cfg.miner_timeout_s),
-            k8s.V1EnvVar(name="ALLOWED_VIDEO_DOMAINS", value=f"{cfg.allowed_video_domains},video-proxy"),
+            k8s.V1EnvVar(
+                name="ALLOWED_VIDEO_DOMAINS",
+                value=f"{cfg.allowed_video_domains},video-proxy",
+            ),
         ],
         resources=k8s.V1ResourceRequirements(
             requests={"cpu": "1", "memory": "2Gi"},

@@ -28,7 +28,13 @@ def test_compute_adaptive_delta_rel_with_baseline_theta():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("old_ip", "old_port", "old_commit_block", "old_sample_block", "expected_old_score"),
+    (
+        "old_ip",
+        "old_port",
+        "old_commit_block",
+        "old_sample_block",
+        "expected_old_score",
+    ),
     [
         ("0.0.0.0", 1, 210, 220, 0.45),
         ("0.0.0.0", 0, 210, 220, None),
@@ -38,7 +44,12 @@ def test_compute_adaptive_delta_rel_with_baseline_theta():
     ],
 )
 async def test_private_winner_requires_valid_commitment_and_current_registration_scores(
-    monkeypatch, old_ip, old_port, old_commit_block, old_sample_block, expected_old_score
+    monkeypatch,
+    old_ip,
+    old_port,
+    old_commit_block,
+    old_sample_block,
+    expected_old_score,
 ):
     settings = SimpleNamespace(
         SCOREVISION_NETUID=44,
@@ -59,7 +70,12 @@ async def test_private_winner_requires_valid_commitment_and_current_registration
         return (
             block,
             json.dumps(
-                {"role": "miner", "track": "private", "element_id": "football"}
+                {
+                    "role": "miner",
+                    "track": "private",
+                    "element_id": "football",
+                    "image_digest": "sha256:" + "a" * 64,
+                }
             ),
         )
 
@@ -69,7 +85,9 @@ async def test_private_winner_requires_valid_commitment_and_current_registration
 
         async def get_all_revealed_commitments(self, _netuid):
             return {
-                "old": [commit(old_commit_block)] if old_commit_block is not None else [],
+                "old": [commit(old_commit_block)]
+                if old_commit_block is not None
+                else [],
                 "current": [commit(110)],
             }
 
@@ -110,7 +128,9 @@ async def test_private_winner_requires_valid_commitment_and_current_registration
     async def fake_inactive():
         return set()
 
-    monkeypatch.setattr(private_registry_mod, "fetch_inactive_miner_tuples", fake_inactive)
+    monkeypatch.setattr(
+        private_registry_mod, "fetch_inactive_miner_tuples", fake_inactive
+    )
 
     winner_uid, scores, _meta, rows = await winner_mod.get_winner_for_element(
         element_id="football",
@@ -122,9 +142,7 @@ async def test_private_winner_requires_valid_commitment_and_current_registration
 
     assert winner_uid == 1
     assert scores == (
-        {0: expected_old_score, 1: 0.5}
-        if expected_old_score is not None
-        else {1: 0.5}
+        {0: expected_old_score, 1: 0.5} if expected_old_score is not None else {1: 0.5}
     )
     assert [row["hotkey"] for row in rows] == (
         ["old", "current"] if expected_old_score is not None else ["current"]
@@ -137,10 +155,9 @@ async def test_public_winner_excludes_expired_recovery_scores(
     monkeypatch, tiebreak_enabled
 ):
     tiebreak_calls = []
+
     async def fake_subtensor():
-        return SimpleNamespace(
-            metagraph=lambda _netuid, mechid=None: fake_metagraph()
-        )
+        return SimpleNamespace(metagraph=lambda _netuid, mechid=None: fake_metagraph())
 
     async def fake_metagraph():
         return SimpleNamespace(hotkeys=["expired", "active"])
@@ -174,15 +191,19 @@ async def test_public_winner_excludes_expired_recovery_scores(
         tiebreak_calls.append(kwargs["candidate_uids"])
         return winner_uid
 
-    monkeypatch.setattr(winner_mod, "get_settings", lambda: SimpleNamespace(
-        SCOREVISION_NETUID=18,
-        SCOREVISION_MECHID=1,
-        VALIDATOR_FALLBACK_UID=99,
-        SCOREVISION_WINDOW_TIEBREAK_ENABLE=tiebreak_enabled,
-        SCOREVISION_WINDOW_K_PER_VALIDATOR=3,
-        SCOREVISION_WINDOW_DELTA_ABS=0.003,
-        SCOREVISION_WINDOW_DELTA_REL=0.03,
-    ))
+    monkeypatch.setattr(
+        winner_mod,
+        "get_settings",
+        lambda: SimpleNamespace(
+            SCOREVISION_NETUID=18,
+            SCOREVISION_MECHID=1,
+            VALIDATOR_FALLBACK_UID=99,
+            SCOREVISION_WINDOW_TIEBREAK_ENABLE=tiebreak_enabled,
+            SCOREVISION_WINDOW_K_PER_VALIDATOR=3,
+            SCOREVISION_WINDOW_DELTA_ABS=0.003,
+            SCOREVISION_WINDOW_DELTA_REL=0.03,
+        ),
+    )
     monkeypatch.setattr(winner_mod, "get_subtensor", fake_subtensor)
     monkeypatch.setattr(winner_mod, "get_validator_indexes_from_chain", fake_indexes)
     monkeypatch.setattr(winner_mod, "dataset_sv_multi", fake_dataset)

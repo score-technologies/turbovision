@@ -2,9 +2,10 @@ import asyncio
 import json
 import logging
 from urllib.parse import urlparse, urlunparse
-from kubernetes import client as k8s, config as k8s_config
-from scorevision.utils.docker_hub import check_image_accessible, exceeds_size_limit, fetch_image_size_gb
-from scorevision.validator.central.private_track.scoring import PRIVATE_SCORING_VERSION
+
+from kubernetes import client as k8s
+from kubernetes import config as k8s_config
+
 from scorevision.spotcheck.orchestrator.blacklist_client import report_failed_spotcheck
 from scorevision.spotcheck.orchestrator.config import SpotcheckConfig, load_config
 from scorevision.spotcheck.orchestrator.ground_truth_client import fetch_ground_truth
@@ -27,16 +28,34 @@ from scorevision.spotcheck.orchestrator.job_factory import (
     generate_spotcheck_id,
 )
 from scorevision.spotcheck.orchestrator.miner_registry import fetch_registered_miners
-from scorevision.spotcheck.orchestrator.pending_spotcheck_client import fetch_pending_spotchecks, remove_completed_spotcheck
+from scorevision.spotcheck.orchestrator.pending_spotcheck_client import (
+    fetch_pending_spotchecks,
+    remove_completed_spotcheck,
+)
+from scorevision.spotcheck.runner.url_validator import is_video_url_allowed
+from scorevision.utils.docker_hub import (
+    check_image_accessible,
+    exceeds_size_limit,
+    fetch_image_size_gb,
+    is_valid_image_digest,
+)
+from scorevision.validator.central.private_track.scoring import PRIVATE_SCORING_VERSION
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("orchestrator")
 
-INFRASTRUCTURE_REASONS = frozenset({
-    "miner_not_ready",
-    "spotcheck_job_timeout",
-    "infrastructure_failure",
-})
+INFRASTRUCTURE_REASONS = frozenset(
+    {
+        "infrastructure_failure",
+    }
+)
+RETRYABLE_CONTAINER_REASONS = frozenset(
+    {
+        "miner_not_ready",
+        "spotcheck_job_timeout",
+        "spotcheck_failed",
+    }
+)
 
 
 async def run(cfg: SpotcheckConfig) -> None:
@@ -52,9 +71,11 @@ async def run(cfg: SpotcheckConfig) -> None:
     for i, target in enumerate(targets):
         logger.info(
             "[%d/%d] %s (image=%s:%s score=%.4f)",
-            i + 1, len(targets),
+            i + 1,
+            len(targets),
             target["miner_hotkey"][:16],
-            target["image_repo"], target["image_tag"],
+            target["image_repo"],
+            target["image_tag"],
             target["original_score"],
         )
 
@@ -62,7 +83,9 @@ async def run(cfg: SpotcheckConfig) -> None:
         if scoring_version != PRIVATE_SCORING_VERSION:
             logger.info(
                 "Skipping %s — scoring version mismatch (result=%d, current=%d)",
-                target["miner_hotkey"][:16], scoring_version, PRIVATE_SCORING_VERSION,
+                target["miner_hotkey"][:16],
+                scoring_version,
+                PRIVATE_SCORING_VERSION,
             )
             continue
 
@@ -78,7 +101,10 @@ async def _resolve_targets(cfg: SpotcheckConfig) -> list[dict]:
         return []
 
     if cfg.test_mode:
-        logger.info("Test mode — skipping miner registration check, using all %d pending targets", len(pending))
+        logger.info(
+            "Test mode — skipping miner registration check, using all %d pending targets",
+            len(pending),
+        )
         targets = pending
     else:
         miners = await fetch_registered_miners(cfg.netuid, cfg.subtensor_network)
@@ -92,11 +118,20 @@ async def _resolve_targets(cfg: SpotcheckConfig) -> list[dict]:
                 continue
             targets.append(target)
 
-        logger.info("Pending: %d | Alive miners: %d | Eligible: %d", len(pending), len(alive_hotkeys), len(targets))
+        logger.info(
+            "Pending: %d | Alive miners: %d | Eligible: %d",
+            len(pending),
+            len(alive_hotkeys),
+            len(targets),
+        )
 
     if len(targets) > cfg.max_spotchecks_per_run:
-        logger.info("Capping to %d oldest spotchecks (total eligible: %d)", cfg.max_spotchecks_per_run, len(targets))
-        targets = targets[:cfg.max_spotchecks_per_run]
+        logger.info(
+            "Capping to %d oldest spotchecks (total eligible: %d)",
+            cfg.max_spotchecks_per_run,
+            len(targets),
+        )
+        targets = targets[: cfg.max_spotchecks_per_run]
 
     return targets
 
@@ -110,31 +145,83 @@ async def _run_single_spotcheck(
     hotkey_short = target["miner_hotkey"][:16]
     challenge_id = target["challenge_id"]
 
-    image_ref = target.get("image_digest") or target["image_tag"]
-
-    accessible = await check_image_accessible(target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token)
-    if not accessible:
-        logger.warning("FAILED %s — image not accessible (miner has not shared GHCR package with Score)", hotkey_short)
+    image_ref = str(target.get("image_digest") or "")
+    if not is_valid_image_digest(image_ref):
+        logger.warning("FAILED %s — missing or invalid image digest", hotkey_short)
         if not cfg.test_mode:
-            await report_failed_spotcheck(cfg.blacklist_api_url, target["miner_hotkey"], "image_unavailable", cfg.auth_token)
-            await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
+            await report_failed_spotcheck(
+                cfg.blacklist_api_url,
+                target["miner_hotkey"],
+                "invalid_image_digest",
+                cfg.auth_token,
+            )
+            await remove_completed_spotcheck(
+                cfg.spotcheck_api_url,
+                challenge_id,
+                cfg.auth_token,
+            )
         else:
-            logger.info("Test mode — skipping blacklist report and removal for %s", hotkey_short)
+            logger.info(
+                "Test mode — skipping blacklist report and removal for %s",
+                hotkey_short,
+            )
         return
 
-    image_size_gb = await fetch_image_size_gb(target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token)
+    accessible = await check_image_accessible(
+        target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token
+    )
+    if not accessible:
+        logger.warning(
+            "FAILED %s — image not accessible (miner has not shared GHCR package with Score)",
+            hotkey_short,
+        )
+        if not cfg.test_mode:
+            await report_failed_spotcheck(
+                cfg.blacklist_api_url,
+                target["miner_hotkey"],
+                "image_unavailable",
+                cfg.auth_token,
+            )
+            await remove_completed_spotcheck(
+                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            )
+        else:
+            logger.info(
+                "Test mode — skipping blacklist report and removal for %s", hotkey_short
+            )
+        return
+
+    image_size_gb = await fetch_image_size_gb(
+        target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token
+    )
     if image_size_gb is not None:
         logger.info("Image %s size: %.2f GB", image_ref, image_size_gb)
     if exceeds_size_limit(image_size_gb, cfg.max_image_size_gb):
-        logger.warning("REJECTED %s — image %.2f GB exceeds limit %.0f GB", hotkey_short, image_size_gb, cfg.max_image_size_gb)
+        logger.warning(
+            "REJECTED %s — image %.2f GB exceeds limit %.0f GB",
+            hotkey_short,
+            image_size_gb,
+            cfg.max_image_size_gb,
+        )
         if not cfg.test_mode:
-            await report_failed_spotcheck(cfg.blacklist_api_url, target["miner_hotkey"], "image_too_large", cfg.auth_token)
-            await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
+            await report_failed_spotcheck(
+                cfg.blacklist_api_url,
+                target["miner_hotkey"],
+                "image_too_large",
+                cfg.auth_token,
+            )
+            await remove_completed_spotcheck(
+                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            )
         else:
-            logger.info("Test mode — skipping blacklist report and removal for %s", hotkey_short)
+            logger.info(
+                "Test mode — skipping blacklist report and removal for %s", hotkey_short
+            )
         return
 
-    ground_truth = await fetch_ground_truth(cfg.gt_api_url, target["challenge_id"], cfg.auth_token)
+    ground_truth = await fetch_ground_truth(
+        cfg.gt_api_url, target["challenge_id"], cfg.auth_token
+    )
     if not ground_truth:
         logger.warning("Skipping %s — no ground truth", hotkey_short)
         return
@@ -143,46 +230,85 @@ async def _run_single_spotcheck(
 
     for attempt in range(1 + cfg.max_spotcheck_retries):
         if attempt > 0:
-            logger.info("Retry %d/%d for %s", attempt, cfg.max_spotcheck_retries, hotkey_short)
+            logger.info(
+                "Retry %d/%d for %s", attempt, cfg.max_spotcheck_retries, hotkey_short
+            )
 
         reason = await _attempt_spotcheck(
-            cfg, batch_api, core_api, target, ground_truth_json,
+            cfg,
+            batch_api,
+            core_api,
+            target,
+            ground_truth_json,
         )
 
         if reason is None:
             logger.info("PASSED: %s", hotkey_short)
             if not cfg.test_mode:
-                await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
+                await remove_completed_spotcheck(
+                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                )
             else:
                 logger.info("Test mode — skipping removal for %s", hotkey_short)
             return
 
-        is_infra_failure = reason in INFRASTRUCTURE_REASONS or _is_gpu_preemption(core_api, reason)
+        is_infra_failure = reason in INFRASTRUCTURE_REASONS or _is_gpu_preemption(
+            core_api, reason
+        )
 
         if reason == "image_pull_failed":
             logger.warning("FAILED: %s — image no longer available", hotkey_short)
             if not cfg.test_mode:
-                await report_failed_spotcheck(cfg.blacklist_api_url, target["miner_hotkey"], "image_unavailable", cfg.auth_token)
-                await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
+                await report_failed_spotcheck(
+                    cfg.blacklist_api_url,
+                    target["miner_hotkey"],
+                    "image_unavailable",
+                    cfg.auth_token,
+                )
+                await remove_completed_spotcheck(
+                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                )
             else:
-                logger.info("Test mode — skipping blacklist report and removal for %s", hotkey_short)
+                logger.info(
+                    "Test mode — skipping blacklist report and removal for %s",
+                    hotkey_short,
+                )
             return
 
-        if is_infra_failure and attempt < cfg.max_spotcheck_retries:
-            logger.warning("Infrastructure failure (%s), will retry %s", reason, hotkey_short)
+        if (
+            is_infra_failure or reason in RETRYABLE_CONTAINER_REASONS
+        ) and attempt < cfg.max_spotcheck_retries:
+            logger.warning(
+                "Spotcheck failure (%s), will retry %s", reason, hotkey_short
+            )
             continue
 
         if is_infra_failure:
-            logger.warning("Infrastructure failure (%s) after retries, skipping blacklist for %s", reason, hotkey_short)
+            logger.warning(
+                "Infrastructure failure (%s) after retries, "
+                "keeping spotcheck queued for %s",
+                reason,
+                hotkey_short,
+            )
+            return
         else:
             logger.warning("FAILED: %s — %s", hotkey_short, reason)
             if not cfg.test_mode:
-                await report_failed_spotcheck(cfg.blacklist_api_url, target["miner_hotkey"], reason, cfg.auth_token)
+                await report_failed_spotcheck(
+                    cfg.blacklist_api_url,
+                    target["miner_hotkey"],
+                    reason,
+                    cfg.auth_token,
+                )
             else:
-                logger.info("Test mode — skipping blacklist report for %s", hotkey_short)
+                logger.info(
+                    "Test mode — skipping blacklist report for %s", hotkey_short
+                )
 
         if not cfg.test_mode:
-            await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
+            await remove_completed_spotcheck(
+                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            )
         else:
             logger.info("Test mode — skipping removal for %s", hotkey_short)
         return
@@ -197,7 +323,15 @@ async def _attempt_spotcheck(
 ) -> str | None:
     spotcheck_id = generate_spotcheck_id(target["miner_hotkey"], target["challenge_id"])
 
-    miner_video_url = _rewrite_video_url(target["video_url"])
+    allowed_domains = frozenset(
+        domain.strip().lower()
+        for domain in cfg.allowed_video_domains.split(",")
+        if domain.strip()
+    )
+    try:
+        miner_video_url = _rewrite_video_url(target["video_url"], allowed_domains)
+    except ValueError:
+        return "video_url_rejected"
 
     miner_job = build_miner_job(
         cfg,
@@ -226,7 +360,9 @@ async def _attempt_spotcheck(
         create_miner_job(batch_api, miner_job)
         create_miner_service(core_api, service)
 
-        if not wait_for_miner_ready(core_api, spotcheck_id, cfg.namespace, cfg.miner_ready_timeout_s):
+        if not wait_for_miner_ready(
+            core_api, spotcheck_id, cfg.namespace, cfg.miner_ready_timeout_s
+        ):
             if _is_image_pull_failure(core_api, spotcheck_id, cfg.namespace):
                 return "image_pull_failed"
             return "miner_not_ready"
@@ -249,7 +385,9 @@ async def _attempt_spotcheck(
 
 
 def _is_image_pull_failure(
-    core_api: k8s.CoreV1Api, spotcheck_id: str, namespace: str,
+    core_api: k8s.CoreV1Api,
+    spotcheck_id: str,
+    namespace: str,
 ) -> bool:
     selector = f"spotcheck-id={spotcheck_id},role=miner"
     try:
@@ -280,7 +418,9 @@ def _failure_reason(status: str, result: dict | None) -> str:
     return "spotcheck_failed"
 
 
-def _rewrite_video_url(original_url: str) -> str:
+def _rewrite_video_url(original_url: str, allowed_domains: frozenset[str]) -> str:
+    if not is_video_url_allowed(original_url, allowed_domains):
+        raise ValueError("video URL domain is not allowed")
     parsed = urlparse(original_url)
     return urlunparse(parsed._replace(scheme="http", netloc="video-proxy"))
 

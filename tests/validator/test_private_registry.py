@@ -19,7 +19,9 @@ class _FakeSubtensor:
 
 
 def _build_metagraph(hotkeys: list[str]):
-    axons = [SimpleNamespace(ip="127.0.0.1", port=8000 + i) for i in range(len(hotkeys))]
+    axons = [
+        SimpleNamespace(ip="127.0.0.1", port=8000 + i) for i in range(len(hotkeys))
+    ]
     return SimpleNamespace(
         hotkeys=hotkeys, axons=axons, block_at_registration=[0] * len(hotkeys)
     )
@@ -30,6 +32,7 @@ def _private_commit(
     *,
     element_id: str,
     image_tag: str | None = "v1",
+    image_digest: str | None = "sha256:" + "a" * 64,
 ) -> tuple[int, str]:
     payload = {
         "role": "miner",
@@ -37,9 +40,43 @@ def _private_commit(
         "element_id": element_id,
         "image_repo": "ghcr.io/mine/pt-solution",
         "image_tag": image_tag,
+        "image_digest": image_digest,
         "hotkey": "ignored-in-test",
     }
     return (block, json.dumps(payload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_digest", [None, "", "sha256:abc123", "md5:" + "a" * 32])
+async def test_private_registry_rejects_missing_or_invalid_image_digest(
+    monkeypatch, image_digest
+):
+    monkeypatch.setattr(
+        "scorevision.validator.central.private_track.registry.get_settings",
+        lambda: SimpleNamespace(SCOREVISION_NETUID=18),
+    )
+    metagraph = _build_metagraph(["hk1"])
+    subtensor = _FakeSubtensor(
+        {
+            "hk1": [
+                _private_commit(
+                    100,
+                    element_id="E1",
+                    image_digest=image_digest,
+                )
+            ]
+        }
+    )
+
+    valid = await get_valid_private_commitments(
+        subtensor,
+        metagraph,
+        set(),
+        element_id="E1",
+        inactive_miner_tuples=set(),
+    )
+
+    assert valid == {}
 
 
 @pytest.mark.asyncio
@@ -111,7 +148,9 @@ async def test_private_registry_keeps_commit_without_image_tag(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_private_registry_selects_latest_commit_per_requested_element(monkeypatch):
+async def test_private_registry_selects_latest_commit_per_requested_element(
+    monkeypatch,
+):
     monkeypatch.setattr(
         "scorevision.validator.central.private_track.registry.get_settings",
         lambda: SimpleNamespace(SCOREVISION_NETUID=18),
@@ -126,8 +165,12 @@ async def test_private_registry_selects_latest_commit_per_requested_element(monk
         }
     )
 
-    e1_miners = await get_registered_miners(subtensor, metagraph, set(), element_id="E1")
-    e2_miners = await get_registered_miners(subtensor, metagraph, set(), element_id="E2")
+    e1_miners = await get_registered_miners(
+        subtensor, metagraph, set(), element_id="E1"
+    )
+    e2_miners = await get_registered_miners(
+        subtensor, metagraph, set(), element_id="E2"
+    )
 
     assert len(e1_miners) == 1
     assert e1_miners[0].commit_block == 100

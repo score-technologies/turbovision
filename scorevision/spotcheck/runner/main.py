@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+
 from scorevision.spotcheck.runner.config import RunnerConfig, load_config
 from scorevision.spotcheck.runner.miner_client import send_challenge, wait_for_ready
 from scorevision.spotcheck.runner.url_validator import is_video_url_allowed
@@ -49,27 +50,47 @@ async def run(cfg: RunnerConfig) -> None:
     )
 
     if timed_out:
-        emit({**base, "status": "FAIL", "reason": "timeout", "elapsed_s": round(elapsed, 3)})
+        emit(
+            {
+                **base,
+                "status": "FAIL",
+                "reason": "timeout",
+                "elapsed_s": round(elapsed, 3),
+            }
+        )
         sys.exit(1)
 
     if response is None:
         emit({**base, "status": "FAIL", "reason": "no_response"})
         sys.exit(1)
 
+    if response.challenge_id != cfg.challenge_id:
+        emit(
+            {
+                **base,
+                "status": "FAIL",
+                "reason": "challenge_id_mismatch",
+                "received_challenge_id": response.challenge_id,
+            }
+        )
+        sys.exit(1)
+
     spotcheck_score = score_predictions(response.predictions or [], cfg.ground_truth)
 
     passed = scores_match(cfg.original_score, spotcheck_score, cfg.match_threshold)
 
-    emit({
-        **base,
-        "status": "PASS" if passed else "FAIL",
-        "reason": "score_match" if passed else "score_mismatch",
-        "spotcheck_score": round(spotcheck_score, 6),
-        "score_diff": round(abs(cfg.original_score - spotcheck_score), 6),
-        "elapsed_s": round(elapsed, 3),
-        "prediction_count": response.prediction_count,
-        "processing_time": round(response.processing_time, 3),
-    })
+    emit(
+        {
+            **base,
+            "status": "PASS" if passed else "FAIL",
+            "reason": "score_match" if passed else "score_mismatch",
+            "spotcheck_score": round(spotcheck_score, 6),
+            "score_diff": round(abs(cfg.original_score - spotcheck_score), 6),
+            "elapsed_s": round(elapsed, 3),
+            "prediction_count": response.prediction_count,
+            "processing_time": round(response.processing_time, 3),
+        }
+    )
 
     sys.exit(0 if passed else 1)
 
