@@ -1075,6 +1075,14 @@ async def spotcheck_loop() -> None:
                 await asyncio.sleep(settings.PRIVATE_SPOTCHECK_INTERVAL_S)
                 continue
 
+            def _resolve_result_image_repo(result: dict, miner) -> str:
+                raw_repo = str(result.get("image_repo") or "").strip()
+                if raw_repo:
+                    return raw_repo
+                if str(result.get("image_digest") or "").strip() == miner.image_digest:
+                    return miner.image_repo
+                return ""
+
             eligible = [
                 r
                 for r in results
@@ -1082,7 +1090,7 @@ async def spotcheck_loop() -> None:
                 and _is_weight_eligible_result(r)
                 and is_valid_image_digest(r.get("image_digest"))
                 and is_valid_image_repo(
-                    r.get("image_repo") or registered_hotkeys[r["miner_hotkey"]].image_repo
+                    _resolve_result_image_repo(r, registered_hotkeys[r["miner_hotkey"]])
                 )
             ]
             if not eligible:
@@ -1094,7 +1102,7 @@ async def spotcheck_loop() -> None:
             miner = registered_hotkeys[chosen["miner_hotkey"]]
             coldkey = metagraph.coldkeys[miner.uid]
 
-            image_repo = str(chosen.get("image_repo") or miner.image_repo).strip()
+            image_repo = _resolve_result_image_repo(chosen, miner)
             image_tag = str(chosen.get("image_tag") or miner.image_tag).strip()
             image_digest = str(chosen["image_digest"]).strip()
             scoring_version = chosen.get("scoring_version", 0)

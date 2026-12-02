@@ -646,3 +646,263 @@ async def test_spotcheck_loop_skips_unpinned_results_and_normalizes_username(mon
     assert pushed[0].challenge_url == ""
     assert pushed[0].miner_username == "alice"
     assert pushed[0].miner_image_digest == VALID_DIGEST
+
+
+@pytest.mark.asyncio
+async def test_oci_index_deduplicates_duplicate_child_digests(monkeypatch):
+    child_digest = "sha256:" + "d" * 64
+    child_fetches = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal child_fetches
+        url = str(request.url)
+        if "ghcr.io/token" in url:
+            return httpx.Response(200, json={"token": "tok"})
+        if url.endswith(f"/manifests/{VALID_DIGEST}"):
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "digest": child_digest,
+                            "size": 1024,
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        }
+                        for _ in range(25)
+                    ],
+                },
+            )
+        if url.endswith(f"/manifests/{child_digest}"):
+            child_fetches += 1
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 2,
+                    "config": {"size": 1024},
+                    "layers": [{"size": 2 * (1024**3)}],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        docker_hub.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(*a, transport=transport, **kw),
+    )
+
+    size_gb = await docker_hub.fetch_image_size_gb("alice/dedup", VALID_DIGEST)
+    assert size_gb == pytest.approx(2.0, abs=0.01)
+    assert child_fetches == 1
+
+
+@pytest.mark.asyncio
+async def test_oci_index_rejects_excessive_fanout_and_cycles(monkeypatch):
+    def _fanout_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "ghcr.io/token" in url:
+            return httpx.Response(200, json={"token": "tok"})
+        return httpx.Response(
+            200,
+            json={
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "digest": f"sha256:{i:064x}",
+                        "size": 1024,
+                        "platform": {"os": "linux", "architecture": f"arch{i}"},
+                    }
+                    for i in range(docker_hub.MAX_CHILD_MANIFESTS_PER_INDEX + 1)
+                ],
+            },
+        )
+
+    transport = httpx.MockTransport(_fanout_handler)
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        docker_hub.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(*a, transport=transport, **kw),
+    )
+    with pytest.raises(docker_hub.InvalidManifestError, match="too many child digests"):
+        await docker_hub.fetch_image_size_gb("alice/fanout", VALID_DIGEST)
+
+    def _cycle_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "ghcr.io/token" in url:
+            return httpx.Response(200, json={"token": "tok"})
+        if url.endswith(f"/manifests/{VALID_DIGEST}"):
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "digest": ALT_DIGEST,
+                            "size": 1024,
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [
+                    {
+                        "digest": VALID_DIGEST,
+                        "size": 1024,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    }
+                ],
+            },
+        )
+
+    cycle_transport = httpx.MockTransport(_cycle_handler)
+    monkeypatch.setattr(
+        docker_hub.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(*a, transport=cycle_transport, **kw),
+    )
+    with pytest.raises(docker_hub.InvalidManifestError, match="cyclic"):
+        await docker_hub.fetch_image_size_gb("alice/cycle", VALID_DIGEST)
+
+
+@pytest.mark.asyncio
+async def test_oci_index_enforces_total_request_budget_and_traversal_timeout(monkeypatch):
+    # 5 child indices x 5 grandchildren = 31 requests > MAX_TOTAL_MANIFEST_REQUESTS (16)
+    def _budget_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "ghcr.io/token" in url:
+            return httpx.Response(200, json={"token": "tok"})
+        if url.endswith(f"/manifests/{VALID_DIGEST}"):
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "digest": f"sha256:{100 + i:064x}",
+                            "size": 1024,
+                            "platform": {"os": "linux", "architecture": f"arm{i}"},
+                        }
+                        for i in range(5)
+                    ],
+                },
+            )
+        if any(url.endswith(f"/manifests/sha256:{100 + i:064x}") for i in range(5)):
+            idx = int(url.rsplit(":", 1)[1], 16) - 100
+            return httpx.Response(
+                200,
+                json={
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "manifests": [
+                        {
+                            "digest": f"sha256:{1000 + idx * 10 + j:064x}",
+                            "size": 1024,
+                            "platform": {"os": "linux", "architecture": f"sub{j}"},
+                        }
+                        for j in range(5)
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"schemaVersion": 2, "config": {"size": 100}, "layers": [{"size": 1024}]},
+        )
+
+    transport = httpx.MockTransport(_budget_handler)
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        docker_hub.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(*a, transport=transport, **kw),
+    )
+    with pytest.raises(docker_hub.InvalidManifestError, match="request budget"):
+        await docker_hub.fetch_image_size_gb("alice/nested-fanout", VALID_DIGEST)
+
+    # Expired whole-traversal timeout returns None (transient) without hanging
+    monkeypatch.setattr(docker_hub, "MAX_MANIFEST_INSPECTION_S", 0.0)
+    size_gb = await docker_hub.fetch_image_size_gb("alice/timeout", VALID_DIGEST)
+    assert size_gb is None
+
+
+@pytest.mark.asyncio
+async def test_spotcheck_loop_skips_missing_repo_when_miner_digest_changed(monkeypatch):
+    from scorevision.validator.central.private_track import runner as pt_runner
+    from scorevision.validator.central.private_track.registry import (
+        RegisteredMiner as PrivateMiner,
+    )
+
+    class _StopLoop(Exception):
+        pass
+
+    pushed = []
+
+    class _FakeSubtensor:
+        async def metagraph(self, _netuid: int):
+            return SimpleNamespace(coldkeys=["5Coldkey0"])
+
+    miner = PrivateMiner(
+        uid=0,
+        hotkey="5MinerHotkey0",
+        ip="93.184.216.34",
+        port=8000,
+        image_repo="ghcr.io/alice/new-repo",
+        image_tag="v2",
+        image_digest=ALT_DIGEST,
+        commit_block=200,
+    )
+    monkeypatch.setattr(
+        pt_runner,
+        "get_settings",
+        lambda: SimpleNamespace(
+            BITTENSOR_WALLET_COLD="cold",
+            BITTENSOR_WALLET_HOT="hot",
+            BLACKLIST_API_URL="",
+            SCOREVISION_NETUID=44,
+            PRIVATE_SPOTCHECK_INTERVAL_S=1,
+        ),
+    )
+    monkeypatch.setattr(pt_runner, "load_hotkey_keypair", lambda *a: object())
+    monkeypatch.setattr(pt_runner, "get_subtensor", AsyncMock(return_value=_FakeSubtensor()))
+    monkeypatch.setattr(pt_runner, "fetch_blacklisted_hotkeys", AsyncMock(return_value=set()))
+    monkeypatch.setattr(pt_runner, "get_registered_miners", AsyncMock(return_value=[miner]))
+    monkeypatch.setattr(
+        pt_runner,
+        "_fetch_recent_results",
+        AsyncMock(
+            return_value=[
+                # Old digest + missing repo must NOT be paired with miner's newer repo!
+                {
+                    "miner_hotkey": miner.hotkey,
+                    "challenge_id": "chal-stale-repo",
+                    "score": 0.90,
+                    "image_repo": "",
+                    "image_digest": VALID_DIGEST,
+                    "scoring_version": 1,
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(pt_runner, "_is_weight_eligible_result", lambda _r: True)
+    monkeypatch.setattr(
+        pt_runner,
+        "_push_pending_spotcheck",
+        AsyncMock(side_effect=lambda sc, _kp: pushed.append(sc)),
+    )
+    monkeypatch.setattr(pt_runner.asyncio, "sleep", AsyncMock(side_effect=_StopLoop()))
+
+    with pytest.raises(_StopLoop):
+        await pt_runner.spotcheck_loop()
+
+    assert pushed == []

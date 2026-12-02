@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 
 import httpx
 
@@ -27,6 +28,10 @@ MANIFEST_LIST_MEDIA_TYPES = frozenset(
     }
 )
 MAX_MANIFEST_INDEX_DEPTH = 2
+MAX_INDEX_DESCRIPTORS = 64
+MAX_CHILD_MANIFESTS_PER_INDEX = 8
+MAX_TOTAL_MANIFEST_REQUESTS = 16
+MAX_MANIFEST_INSPECTION_S = 30.0
 
 
 class InvalidManifestError(ValueError):
@@ -133,6 +138,12 @@ async def _get_manifest_size(
         "Authorization": f"Bearer {token}",
         "Accept": MANIFEST_ACCEPT,
     }
+    state: dict[str, object] = {
+        "requests": 0,
+        "deadline": time.monotonic() + MAX_MANIFEST_INSPECTION_S,
+        "visited": {},
+        "in_progress": set(),
+    }
     async with httpx.AsyncClient(timeout=15) as client:
         return await _fetch_manifest_size(
             client,
@@ -140,6 +151,7 @@ async def _get_manifest_size(
             reference,
             headers,
             depth=0,
+            state=state,
         )
 
 
@@ -150,57 +162,105 @@ async def _fetch_manifest_size(
     headers: dict[str, str],
     *,
     depth: int,
+    state: dict[str, object] | None = None,
 ) -> float:
-    url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{reference}"
-    resp = await client.get(url, headers=headers)
-    if resp.status_code in (400, 404, 405, 410):
+    if state is None:
+        state = {
+            "requests": 0,
+            "deadline": time.monotonic() + MAX_MANIFEST_INSPECTION_S,
+            "visited": {},
+            "in_progress": set(),
+        }
+    visited: dict[str, float] = state["visited"]  # type: ignore[assignment]
+    in_progress: set[str] = state["in_progress"]  # type: ignore[assignment]
+    deadline: float = state["deadline"]  # type: ignore[assignment]
+
+    if reference in visited:
+        return visited[reference]
+    if reference in in_progress:
         raise InvalidManifestError(
-            f"manifest {image_repo}@{reference} returned permanent HTTP {resp.status_code}"
+            f"cyclic manifest index reference detected at {image_repo}@{reference}"
         )
-    resp.raise_for_status()
+
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise httpx.TimeoutException(
+            f"manifest inspection exceeded whole-traversal budget ({MAX_MANIFEST_INSPECTION_S}s)"
+        )
+
+    requests_used = int(state["requests"]) + 1  # type: ignore[arg-type]
+    if requests_used > MAX_TOTAL_MANIFEST_REQUESTS:
+        raise InvalidManifestError(
+            f"manifest index traversal exceeded request budget ({MAX_TOTAL_MANIFEST_REQUESTS})"
+        )
+    state["requests"] = requests_used
+
+    in_progress.add(reference)
     try:
-        manifest = resp.json()
-    except ValueError as exc:
-        raise InvalidManifestError(
-            f"manifest for {image_repo}@{reference} is not valid JSON"
-        ) from exc
-    if not isinstance(manifest, dict):
-        raise InvalidManifestError(f"manifest for {image_repo}@{reference} is not a JSON object")
-
-    media_type = manifest.get("mediaType")
-    if media_type is not None and not isinstance(media_type, str):
-        raise InvalidManifestError(
-            f"manifest mediaType must be a string (got {type(media_type).__name__})"
-        )
-
-    is_index = media_type in MANIFEST_LIST_MEDIA_TYPES or "manifests" in manifest
-    if not is_index:
-        return _sum_layer_sizes(manifest)
-
-    if depth >= MAX_MANIFEST_INDEX_DEPTH:
-        raise InvalidManifestError(
-            f"manifest index nesting depth exceeded limit ({MAX_MANIFEST_INDEX_DEPTH})"
-        )
-
-    target_digests = _select_child_manifest_digests(manifest)
-    if not target_digests:
-        raise InvalidManifestError(
-            f"manifest index for {image_repo}@{reference} has no resolvable child digests"
-        )
-
-    child_sizes: list[float] = []
-    for digest in target_digests:
-        child_sizes.append(
-            await _fetch_manifest_size(
-                client,
-                image_repo,
-                digest,
-                headers,
-                depth=depth + 1,
+        url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{reference}"
+        resp = await client.get(url, headers=headers, timeout=min(15.0, remaining_s))
+        if resp.status_code in (400, 404, 405, 410):
+            raise InvalidManifestError(
+                f"manifest {image_repo}@{reference} returned permanent HTTP {resp.status_code}"
             )
-        )
+        resp.raise_for_status()
+        try:
+            manifest = resp.json()
+        except ValueError as exc:
+            raise InvalidManifestError(
+                f"manifest for {image_repo}@{reference} is not valid JSON"
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise InvalidManifestError(
+                f"manifest for {image_repo}@{reference} is not a JSON object"
+            )
 
-    return max(child_sizes)
+        media_type = manifest.get("mediaType")
+        if media_type is not None and not isinstance(media_type, str):
+            raise InvalidManifestError(
+                f"manifest mediaType must be a string (got {type(media_type).__name__})"
+            )
+        content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+        is_index = (
+            media_type in MANIFEST_LIST_MEDIA_TYPES
+            or content_type in MANIFEST_LIST_MEDIA_TYPES
+            or "manifests" in manifest
+        )
+        if not is_index:
+            size_gb = _sum_layer_sizes(manifest)
+            visited[reference] = size_gb
+            return size_gb
+
+        if depth >= MAX_MANIFEST_INDEX_DEPTH:
+            raise InvalidManifestError(
+                f"manifest index nesting depth exceeded limit ({MAX_MANIFEST_INDEX_DEPTH})"
+            )
+
+        target_digests = _select_child_manifest_digests(manifest)
+        if not target_digests:
+            raise InvalidManifestError(
+                f"manifest index for {image_repo}@{reference} has no resolvable child digests"
+            )
+
+        child_sizes: list[float] = []
+        for digest in target_digests:
+            child_sizes.append(
+                await _fetch_manifest_size(
+                    client,
+                    image_repo,
+                    digest,
+                    headers,
+                    depth=depth + 1,
+                    state=state,
+                )
+            )
+
+        max_size_gb = max(child_sizes)
+        visited[reference] = max_size_gb
+        return max_size_gb
+    finally:
+        in_progress.discard(reference)
 
 
 def _get_optional_dict(obj: dict, field_name: str) -> dict:
@@ -228,10 +288,23 @@ def _is_attestation_descriptor(descriptor: dict) -> bool:
     return False
 
 
+def _deduplicate_digests(digests: list[str]) -> list[str]:
+    unique = list(dict.fromkeys(digests))
+    if len(unique) > MAX_CHILD_MANIFESTS_PER_INDEX:
+        raise InvalidManifestError(
+            f"manifest index references too many child digests ({len(unique)} > {MAX_CHILD_MANIFESTS_PER_INDEX})"
+        )
+    return unique
+
+
 def _select_child_manifest_digests(index: dict) -> list[str]:
     raw_manifests = index.get("manifests")
     if not isinstance(raw_manifests, list):
         raise InvalidManifestError("manifest index 'manifests' field must be a list")
+    if len(raw_manifests) > MAX_INDEX_DESCRIPTORS:
+        raise InvalidManifestError(
+            f"manifest index contains too many descriptors ({len(raw_manifests)} > {MAX_INDEX_DESCRIPTORS})"
+        )
 
     descriptors: list[dict] = []
     for m in raw_manifests:
@@ -245,11 +318,11 @@ def _select_child_manifest_digests(index: dict) -> list[str]:
     # Always inspect all linux/amd64 descriptors first regardless of annotations.
     amd64_digests = _find_amd64_digests(descriptors)
     if amd64_digests:
-        return amd64_digests
+        return _deduplicate_digests(amd64_digests)
 
     non_attestation = [m for m in descriptors if not _is_attestation_descriptor(m)]
     chosen = non_attestation or descriptors
-    return [str(m["digest"]) for m in chosen]
+    return _deduplicate_digests([str(m["digest"]) for m in chosen])
 
 
 def _find_amd64_digests(descriptors: list[dict]) -> list[str]:
