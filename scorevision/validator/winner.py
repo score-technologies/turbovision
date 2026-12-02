@@ -733,6 +733,7 @@ async def get_winner_for_element(
     )
 
     winner_from_tiebreak_only_pool = False
+    tiebreak_similar_uids: set[int] = set()
     tiebreak_enabled_for_lane = bool(settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE)
     if tiebreak_enabled_for_lane:
         try:
@@ -881,6 +882,7 @@ async def get_winner_for_element(
                 first_commit_block_by_hk=first_commit_block_by_hk_tiebreak,
                 min_common_challenges=8,
                 similarity_threshold=similarity_threshold,
+                out_similar_uids=tiebreak_similar_uids,
             )
             if final_uid != winner_uid:
                 logger.info(
@@ -927,6 +929,12 @@ async def get_winner_for_element(
         )
         winner_uid = TARGET_UID
         final_score = float(scores_by_miner.get(TARGET_UID, 0.0) or 0.0)
+
+    if len(tiebreak_similar_uids) > 1:
+        clone_uids = tiebreak_similar_uids - {winner_uid}
+        for row in sample_rows_all:
+            if int(row.get("uid", -1)) in clone_uids:
+                row["tiebreak_clone"] = True
 
     CURRENT_WINNER.set(winner_uid)
     VALIDATOR_WINNER_SCORE.set(final_score)

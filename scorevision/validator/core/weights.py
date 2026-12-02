@@ -709,9 +709,12 @@ def _ranked_private_rows(
     seen_coldkeys: set[str] = set()
     seen_digests: set[str] = set()
     for row in sorted_rows:
+        is_winner_row = winner_uid is not None and int(row.get("uid", -1)) == int(winner_uid)
+        if not is_winner_row and row.get("tiebreak_clone"):
+            continue
         if dedupe_coldkeys:
             coldkey = str(row.get("coldkey") or "").strip()
-            if enforce_non_empty_coldkey and not coldkey:
+            if enforce_non_empty_coldkey and not coldkey and not is_winner_row:
                 continue
             if coldkey:
                 if coldkey in seen_coldkeys:

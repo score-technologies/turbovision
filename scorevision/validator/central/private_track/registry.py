@@ -1,11 +1,17 @@
 import json
 import logging
+import re
 from dataclasses import dataclass
 
 import bittensor as bt
 
 from scorevision.utils.bittensor_commitments import get_all_revealed_commitments
 from scorevision.utils.docker_hub import is_valid_image_digest
+
+_VALID_PRIVATE_IMAGE_REPO_RE = re.compile(
+    r"^(?:ghcr\.io/)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})"
+    r"(?:/[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?)+$"
+)
 from scorevision.utils.inactive_miners import (
     InactiveMinerTuple,
     fetch_inactive_miner_tuples,
@@ -73,6 +79,8 @@ def _pick_earliest_private_commit_block_for_element(
     wanted_element_id: str | None,
     *,
     min_block: int,
+    hotkey: str,
+    inactive_miner_tuples: set[InactiveMinerTuple] | None = None,
 ) -> int | None:
     wanted = str(wanted_element_id).strip() if wanted_element_id is not None else None
     earliest_block: int | None = None
@@ -102,7 +110,17 @@ def _pick_earliest_private_commit_block_for_element(
         )
         if wanted is not None and committed_element_id != wanted:
             continue
+        image_repo = str(obj.get("image_repo") or "").strip()
+        if not image_repo or ".." in image_repo or not _VALID_PRIVATE_IMAGE_REPO_RE.fullmatch(image_repo):
+            continue
         if not is_valid_image_digest(obj.get("image_digest")):
+            continue
+        if is_inactive_miner_tuple(
+            inactive_miner_tuples,
+            hotkey=hotkey,
+            element_id=wanted,
+            commit_block=block_i,
+        ):
             continue
         if earliest_block is None or block_i < earliest_block:
             earliest_block = block_i
@@ -183,6 +201,8 @@ async def get_valid_private_commitments(
                 commitment,
                 element_id,
                 min_block=reg_block,
+                hotkey=hotkey,
+                inactive_miner_tuples=inactive_miner_tuples,
             )
             out_first_commit_blocks[hotkey] = (
                 int(earliest_blk) if earliest_blk is not None else int(block)

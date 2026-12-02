@@ -45,13 +45,18 @@ def build_miner_job(
         "miner-hotkey": miner_hotkey[:16],
     }
 
-    miner_env = [k8s.V1EnvVar(name="NETUID", value=str(cfg.netuid))]
+    # BLACKLIST_ENABLED checks validator stake via Subtensor + local wallet, which is
+    # intentionally unreachable inside an isolated spotcheck pod; only VERIFY_ENABLED
+    # (pure cryptographic signature verification) is toggled by disable_miner_auth.
+    miner_env = [
+        k8s.V1EnvVar(name="BLACKLIST_ENABLED", value="false"),
+        k8s.V1EnvVar(name="BLACKLIST", value="false"),
+        k8s.V1EnvVar(name="NETUID", value=str(cfg.netuid)),
+    ]
     if cfg.disable_miner_auth:
         miner_env = [
             k8s.V1EnvVar(name="VERIFY_ENABLED", value="false"),
-            k8s.V1EnvVar(name="BLACKLIST_ENABLED", value="false"),
             k8s.V1EnvVar(name="VERIFY", value="false"),
-            k8s.V1EnvVar(name="BLACKLIST", value="false"),
             *miner_env,
         ]
 

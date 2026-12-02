@@ -1101,6 +1101,7 @@ async def spotcheck_loop() -> None:
                 challenge_id=chosen["challenge_id"],
                 challenge_url=chosen.get("video_url", ""),
                 original_score=float(chosen["score"]),
+                groundtruth_type=str(chosen.get("groundtruth_type") or ""),
             )
 
             await _push_pending_spotcheck(spotcheck, keypair)

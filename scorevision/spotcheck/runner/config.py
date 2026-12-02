@@ -21,6 +21,8 @@ def _unwrap_object_payload(raw_gt: Any) -> dict[str, Any] | None:
         payload = payload[0]
     if isinstance(payload, dict) and isinstance(payload.get("meta"), dict):
         payload = payload["meta"]
+    if isinstance(payload, dict) and isinstance(payload.get("item"), dict):
+        payload = payload["item"]
     return payload if isinstance(payload, dict) else None
 
 
@@ -89,18 +91,20 @@ def _read_json_env_or_file(
     return None
 
 
+def _parse_original_predictions(raw_preds: Any, gt_type: str) -> GroundTruthPayload | None:
+    if raw_preds is None:
+        return None
+    if gt_type in ("cricket_delivery", "tcg_grading") and raw_preds == []:
+        return None
+    return _parse_ground_truth(raw_preds, gt_type)
+
+
 def _load_signing_keypair() -> Any:
     seed = os.environ.get("SPOTCHECK_SIGNING_SEED", "").strip()
     if seed:
         from bittensor_wallet import Keypair
 
         return Keypair.create_from_seed(seed)
-    cold = os.environ.get("BITTENSOR_WALLET_COLD", "").strip()
-    hot = os.environ.get("BITTENSOR_WALLET_HOT", "").strip()
-    if cold and hot:
-        from scorevision.utils.bittensor_helpers import load_hotkey_keypair
-
-        return load_hotkey_keypair(cold, hot)
     return None
 
 
@@ -144,9 +148,7 @@ def load_config() -> RunnerConfig:
         json_env="ORIGINAL_PREDICTIONS_JSON",
         required=False,
     )
-    original_predictions = (
-        _parse_ground_truth(raw_orig_preds, gt_type) if raw_orig_preds is not None else None
-    )
+    original_predictions = _parse_original_predictions(raw_orig_preds, gt_type)
 
     return RunnerConfig(
         challenge_id=os.environ["CHALLENGE_ID"],

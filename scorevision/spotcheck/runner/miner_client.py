@@ -10,18 +10,10 @@ from scorevision.utils.schemas import ChallengeRequest, ChallengeResponse
 READINESS_TIMEOUT_S = 300
 READINESS_POLL_S = 3
 LARGE_RESPONSE_BYTES = 1_000_000
-AUTH_REJECTED_STATUS_CODES = frozenset({401, 403, 422})
 
 
 class ResponseTooLargeError(Exception):
     pass
-
-
-class MinerAuthRejectedError(Exception):
-    def __init__(self, status_code: int, detail: str = "") -> None:
-        self.status_code = status_code
-        self.detail = detail
-        super().__init__(f"miner rejected request auth/schema with HTTP {status_code}: {detail}")
 
 
 async def _post_with_size_limit(
@@ -124,16 +116,11 @@ async def send_challenge(
                 timeout=timeout_s,
             )
             elapsed = time.perf_counter() - start
-            if response.status_code in AUTH_REJECTED_STATUS_CODES:
-                raise MinerAuthRejectedError(response.status_code, response.text[:200])
             response.raise_for_status()
             return ChallengeResponse(**response.json()), elapsed, False
 
     except (asyncio.TimeoutError, httpx.TimeoutException):
         return None, time.perf_counter() - start, True
-
-    except MinerAuthRejectedError:
-        raise
 
     except ResponseTooLargeError:
         print(

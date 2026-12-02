@@ -13,6 +13,7 @@ from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
 from scorevision.spotcheck.runner import config as runner_config
 from scorevision.spotcheck.runner import main as runner
 from scorevision.spotcheck.runner import miner_client
+from scorevision.utils.inactive_miners import InactiveMinerTuple
 from scorevision.utils.schemas import (
     ChallengeRequest,
     ChallengeResponse,
@@ -110,9 +111,23 @@ async def test_private_lane_tiebreak_preserves_earliest_commit_across_model_upgr
 
         async def get_all_revealed_commitments(self, _netuid):
             return {
-                # Pre-reg commit (50) ignored; earliest valid is 120; upgrade at 250 kept!
+                # Pre-reg (50), invalid repo squat (110), and inactive (115) must all be ignored;
+                # earliest valid is 120; upgrade at 250 must keep priority at 120!
                 "hk-original": [
                     _commit(50, VALID_DIGEST),
+                    (
+                        110,
+                        json.dumps(
+                            {
+                                "role": "miner",
+                                "track": "private",
+                                "element_id": "football",
+                                "image_repo": "",
+                                "image_digest": VALID_DIGEST,
+                            }
+                        ),
+                    ),
+                    _commit(115, VALID_DIGEST),
                     _commit(120, VALID_DIGEST),
                     _commit(250, ALT_DIGEST),
                 ],
@@ -151,6 +166,9 @@ async def test_private_lane_tiebreak_preserves_earliest_commit_across_model_upgr
 
     def _fake_pick_winner(provisional_uid, **kwargs):
         tiebreak_kwargs_seen.append((provisional_uid, kwargs))
+        out_sim = kwargs.get("out_similar_uids")
+        if out_sim is not None:
+            out_sim.update({0, 1})
         return 0
 
     async def _forbid_public_commit_lookup(*_args, **_kwargs):
@@ -175,7 +193,11 @@ async def test_private_lane_tiebreak_preserves_earliest_commit_across_model_upgr
     monkeypatch.setattr(
         private_registry_mod,
         "fetch_inactive_miner_tuples",
-        AsyncMock(return_value=set()),
+        AsyncMock(
+            return_value={
+                InactiveMinerTuple(hotkey="hk-original", element_id="football", commit_block=115)
+            }
+        ),
     )
 
     winner_uid, _scores, _meta, rows = await winner_mod.get_winner_for_element(
@@ -195,10 +217,13 @@ async def test_private_lane_tiebreak_preserves_earliest_commit_across_model_upgr
         "hk-original": 120,
         "hk-clone": 200,
     }
-    assert {row["hotkey"]: (row["coldkey"], row["image_digest"]) for row in rows} == {
-        "hk-original": ("ck-a", ALT_DIGEST),
-        "hk-clone": ("ck-b", VALID_DIGEST),
-    }
+    by_hk = {row["hotkey"]: row for row in rows}
+    assert (by_hk["hk-original"]["coldkey"], by_hk["hk-original"]["image_digest"]) == (
+        "ck-a",
+        ALT_DIGEST,
+    )
+    assert by_hk["hk-original"].get("tiebreak_clone") is None
+    assert by_hk["hk-clone"].get("tiebreak_clone") is True
 
 
 @pytest.mark.asyncio
@@ -274,6 +299,15 @@ def test_private_ranked_weights_honors_tiebreak_target_uid_coldkey_and_digest_de
             "n_challenges": 30,
         },
         {
+            "hotkey": "hk-behavioral-clone",
+            "uid": 14,
+            "coldkey": "ck-fresh-clone",
+            "image_digest": "sha256:" + "e" * 64,
+            "avg_score": 0.5006,
+            "n_challenges": 30,
+            "tiebreak_clone": True,
+        },
+        {
             "hotkey": "hk-original",
             "uid": 20,
             "coldkey": "ck-honest-1",
@@ -291,7 +325,8 @@ def test_private_ranked_weights_honors_tiebreak_target_uid_coldkey_and_digest_de
         },
     ]
 
-    # 1. Honors winner_uid=20 at Rank 1, dedupes ck-sybil + same image_digest + empty coldkey
+    # 1. Honors winner_uid=20 at Rank 1, excludes behavioral clones (even on fresh coldkey+digest),
+    #    dedupes ck-sybil + same image_digest + empty coldkey
     ranked = _ranked_private_rows(rows, min_samples=20, winner_uid=20)
     assert [(r["rank"], r["uid"], r["coldkey"]) for r in ranked] == [
         (1, 20, "ck-honest-1"),
@@ -299,7 +334,15 @@ def test_private_ranked_weights_honors_tiebreak_target_uid_coldkey_and_digest_de
         (3, 30, "ck-honest-2"),
     ]
 
-    # 2. When winner.py routes disqualified copycat to TARGET_UID=6 (not in eligible rows),
+    # 2. Winner with empty coldkey is never dropped when other rows have coldkeys
+    rows_empty_winner = [
+        {"hotkey": "w", "uid": 20, "coldkey": "", "avg_score": 0.50, "n_challenges": 30},
+        {"hotkey": "s", "uid": 30, "coldkey": "ck-2", "avg_score": 0.48, "n_challenges": 30},
+    ]
+    ranked_empty_w = _ranked_private_rows(rows_empty_winner, min_samples=20, winner_uid=20)
+    assert [r["uid"] for r in ranked_empty_w] == [20, 30]
+
+    # 3. When winner.py routes disqualified copycat to TARGET_UID=6 (not in eligible rows),
     # _private_ranked_weight_allocations returns [] so weights_loop routes to TARGET_UID=6!
     assert (
         _private_ranked_weight_allocations(rows, elem_weight=0.5, min_samples=20, winner_uid=6)
@@ -432,12 +475,21 @@ def test_cricket_predictions_match_handles_none_fields_and_gt_meta_unwrapping():
     )
     assert runner.predictions_match(cricket_partial, divergent_resp, cfg) is False
 
-    # Verify [{"meta": {...}}] unwrapping & empty list rejection (matching challenges.py)
+    # Verify [{"meta": {...}}] & PredictionPayload({"type": ..., "item": {...}}) unwrapping
     wrapped_cricket = [{"meta": cricket_partial.model_dump()}]
     assert runner_config._infer_groundtruth_type(wrapped_cricket) == "cricket_delivery"
     parsed_c = runner_config._parse_ground_truth(wrapped_cricket, "cricket_delivery")
     assert isinstance(parsed_c, CricketDeliveryPrediction)
     assert parsed_c.kph == 138.0
+
+    envelope = {"type": "cricket_delivery", "item": cricket_partial.model_dump()}
+    parsed_env = runner_config._parse_original_predictions(envelope, "cricket_delivery")
+    assert isinstance(parsed_env, CricketDeliveryPrediction)
+    assert parsed_env.kph == 138.0
+
+    # Empty original_predictions=[] for cricket/TCG must NOT crash load_config()
+    assert runner_config._parse_original_predictions([], "cricket_delivery") is None
+    assert runner_config._parse_original_predictions([], "tcg_grading") is None
 
     with pytest.raises(ValueError):
         runner_config._parse_ground_truth([], "cricket_delivery")
@@ -553,7 +605,7 @@ async def test_fiber_signing_binds_miner_hotkey_and_auth_401_is_infra_failure(mo
     assert keypair.verify(f"{nonce}:{miner_hk}:{payload_hash}", bytes.fromhex(sig_hex))
     assert not keypair.verify(f"{nonce}:5DifferentMiner:{payload_hash}", bytes.fromhex(sig_hex))
 
-    # HTTP 401 from miner must emit infrastructure_failure (NOT no_response -> no false blacklist!)
+    # HTTP 401 from an untrusted miner must NOT grant infrastructure_failure immunity
     monkeypatch.setattr(
         miner_client.httpx,
         "AsyncClient",
@@ -583,10 +635,9 @@ async def test_fiber_signing_binds_miner_hotkey_and_auth_401_is_infra_failure(mo
     with pytest.raises(SystemExit) as exc_info:
         await runner.run(cfg)
     assert exc_info.value.code == 1
-    assert emitted.call_args.args[0]["reason"] == "infrastructure_failure"
+    assert emitted.call_args.args[0]["reason"] == "no_response"
     assert (
-        orchestrator._failure_reason("Failed", emitted.call_args.args[0])
-        == "infrastructure_failure"
+        orchestrator._failure_reason("Failed", emitted.call_args.args[0]) == "spotcheck_no_response"
     )
 
 
@@ -666,7 +717,7 @@ async def test_orchestrator_network_policy_fail_closed_and_large_payload_configm
     assert "delete_cm" in call_order
     assert call_order.index("cleanup_miner") < call_order.index("delete_netpol")
 
-    # 3. disable_miner_auth=False requires signing_secret_name
+    # 3. disable_miner_auth=False requires signing_secret_name and keeps BLACKLIST_ENABLED=false
     with pytest.raises(ValueError):
         job_factory.build_miner_job(
             _spotcheck_config(disable_miner_auth=False, signing_secret_name=""),
@@ -676,6 +727,21 @@ async def test_orchestrator_network_policy_fail_closed_and_large_payload_configm
             VALID_DIGEST,
             "5Miner",
         )
+
+    signed_job = job_factory.build_miner_job(
+        _spotcheck_config(disable_miner_auth=False, signing_secret_name="spotcheck-signer"),
+        "abcd1234",
+        "ghcr.io/example/miner",
+        "v1",
+        VALID_DIGEST,
+        "5Miner",
+    )
+    signed_env = {e.name: e.value for e in signed_job.spec.template.spec.containers[0].env}
+    assert "VERIFY_ENABLED" not in signed_env
+    assert "VERIFY" not in signed_env
+    assert signed_env["BLACKLIST_ENABLED"] == "false"
+    assert signed_env["BLACKLIST"] == "false"
+    assert signed_env["NETUID"] == "44"
 
 
 def test_runner_load_config_reads_ground_truth_and_original_predictions_from_files(

@@ -7,11 +7,7 @@ from scorevision.spotcheck.runner.config import (
     RunnerConfig,
     load_config,
 )
-from scorevision.spotcheck.runner.miner_client import (
-    MinerAuthRejectedError,
-    send_challenge,
-    wait_for_ready,
-)
+from scorevision.spotcheck.runner.miner_client import send_challenge, wait_for_ready
 from scorevision.spotcheck.runner.url_validator import is_video_url_allowed
 from scorevision.utils.schemas import (
     ChallengeResponse,
@@ -195,26 +191,15 @@ async def run(cfg: RunnerConfig) -> None:
     req_video_url = None if cfg.groundtruth_type == "tcg_grading" else media_url
     req_image_url = media_url if cfg.groundtruth_type == "tcg_grading" else None
 
-    try:
-        response, elapsed, timed_out = await send_challenge(
-            challenge_id=cfg.challenge_id,
-            video_url=req_video_url,
-            image_url=req_image_url,
-            timeout_s=cfg.miner_timeout_s,
-            miner_url=cfg.miner_url,
-            miner_hotkey=cfg.miner_hotkey,
-            keypair=cfg.keypair,
-        )
-    except MinerAuthRejectedError as exc:
-        emit(
-            {
-                **base,
-                "status": "FAIL",
-                "reason": "infrastructure_failure",
-                "detail": f"miner_auth_rejected_http_{exc.status_code}",
-            }
-        )
-        sys.exit(1)
+    response, elapsed, timed_out = await send_challenge(
+        challenge_id=cfg.challenge_id,
+        video_url=req_video_url,
+        image_url=req_image_url,
+        timeout_s=cfg.miner_timeout_s,
+        miner_url=cfg.miner_url,
+        miner_hotkey=cfg.miner_hotkey,
+        keypair=cfg.keypair,
+    )
 
     if timed_out:
         emit(
