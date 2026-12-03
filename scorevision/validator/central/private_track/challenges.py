@@ -1,5 +1,7 @@
+import asyncio
 from dataclasses import dataclass
 from logging import getLogger
+from time import perf_counter
 import httpx
 from scorevision.utils.challenges import get_next_challenge_v3, _coerce_payload_frames
 from scorevision.utils.signing import build_validator_query_params
@@ -119,6 +121,52 @@ async def complete_task_assignment(
         response.raise_for_status()
 
 
+async def _download_clip(url: str) -> tuple[int, int | None]:
+    async with httpx.AsyncClient(timeout=None, follow_redirects=True) as client:
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            raw_length = response.headers.get("content-length")
+            expected = int(raw_length) if raw_length and raw_length.isdigit() else None
+            received = 0
+            async for chunk in response.aiter_bytes():
+                received += len(chunk)
+            return received, expected
+
+
+async def warm_up_clip(url: str, timeout_s: float) -> bool:
+    """Download the whole clip before miners do.
+
+    Fills the CDN cache from R2 so miners hit a warm cache, and rejects clips the origin
+    cannot serve in full within `timeout_s` (truncated or stalled transfers), since miners
+    would fail on them too.
+    """
+    started = perf_counter()
+    try:
+        received, expected = await asyncio.wait_for(_download_clip(url), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Clip warm-up timed out after %.1fs url=%s", perf_counter() - started, url
+        )
+        return False
+    except Exception as e:
+        logger.warning("Clip warm-up failed url=%s error=%s", url, e)
+        return False
+
+    elapsed = perf_counter() - started
+    if received == 0 or (expected is not None and received != expected):
+        logger.warning(
+            "Clip warm-up incomplete url=%s received=%d expected=%s elapsed=%.1fs",
+            url,
+            received,
+            expected,
+            elapsed,
+        )
+        return False
+
+    logger.info("Clip warm-up ok url=%s bytes=%d elapsed=%.1fs", url, received, elapsed)
+    return True
+
+
 async def get_challenge_with_ground_truth(
     manifest_hash: str,
     element_id: str,
@@ -157,6 +205,17 @@ async def get_challenge_with_ground_truth(
                 "Challenge missing task_id or challenge asset (video_url/image_url/frames), retrying"
             )
             continue
+
+        warmup_timeout_s = float(getattr(get_settings(), "PRIVATE_CLIP_WARMUP_TIMEOUT_S", 0) or 0)
+        if video_url and warmup_timeout_s > 0:
+            if not await warm_up_clip(video_url, warmup_timeout_s):
+                logger.warning(
+                    "Challenge %s skipped: clip not downloadable in full (attempt %d/%d)",
+                    challenge_id,
+                    attempt + 1,
+                    max_retries,
+                )
+                continue
 
         try:
             await complete_task_assignment(
