@@ -14,6 +14,11 @@ from scorevision.utils.bittensor_helpers import get_subtensor, load_hotkey_keypa
 from scorevision.utils.blacklist import BlacklistAPI, fetch_blacklisted_hotkeys
 from scorevision.utils.cloudflare_helpers import emit_shard, index_shard_keys
 from scorevision.utils.data_models import SVChallenge, SVEvaluation, SVRunOutput
+from scorevision.utils.docker_hub import (
+    is_valid_image_digest,
+    is_valid_image_repo,
+    normalize_ghcr_repo,
+)
 from scorevision.utils.manifest import Manifest
 from scorevision.utils.r2 import (
     R2Config,
@@ -1070,10 +1075,23 @@ async def spotcheck_loop() -> None:
                 await asyncio.sleep(settings.PRIVATE_SPOTCHECK_INTERVAL_S)
                 continue
 
+            def _resolve_result_image_repo(result: dict, miner) -> str:
+                raw_repo = str(result.get("image_repo") or "").strip()
+                if raw_repo:
+                    return raw_repo
+                if str(result.get("image_digest") or "").strip() == miner.image_digest:
+                    return miner.image_repo
+                return ""
+
             eligible = [
                 r
                 for r in results
-                if r.get("miner_hotkey") in registered_hotkeys and _is_weight_eligible_result(r)
+                if r.get("miner_hotkey") in registered_hotkeys
+                and _is_weight_eligible_result(r)
+                and is_valid_image_digest(r.get("image_digest"))
+                and is_valid_image_repo(
+                    _resolve_result_image_repo(r, registered_hotkeys[r["miner_hotkey"]])
+                )
             ]
             if not eligible:
                 logger.info("No eligible miners with recent results for spot check")
@@ -1084,22 +1102,22 @@ async def spotcheck_loop() -> None:
             miner = registered_hotkeys[chosen["miner_hotkey"]]
             coldkey = metagraph.coldkeys[miner.uid]
 
-            image_repo = chosen.get("image_repo", miner.image_repo)
-            image_tag = chosen.get("image_tag", miner.image_tag)
-            image_digest = chosen.get("image_digest", "")
+            image_repo = _resolve_result_image_repo(chosen, miner)
+            image_tag = str(chosen.get("image_tag") or miner.image_tag).strip()
+            image_digest = str(chosen["image_digest"]).strip()
             scoring_version = chosen.get("scoring_version", 0)
 
             spotcheck = PendingSpotcheck(
                 datetime_spotcheck=datetime.now(timezone.utc),
                 miner_hotkey=miner.hotkey,
                 miner_coldkey=coldkey,
-                miner_username=image_repo.split("/")[0] if image_repo else "",
+                miner_username=normalize_ghcr_repo(image_repo).split("/")[0],
                 miner_image_repo=image_repo,
                 miner_image_tag=image_tag,
                 miner_image_digest=image_digest,
                 scoring_version=scoring_version,
                 challenge_id=chosen["challenge_id"],
-                challenge_url=chosen.get("video_url", ""),
+                challenge_url=chosen.get("video_url") or chosen.get("image_url", ""),
                 original_score=float(chosen["score"]),
             )
 
