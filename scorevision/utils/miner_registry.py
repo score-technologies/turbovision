@@ -578,6 +578,16 @@ HARDCODED_BLACKLIST_HOTKEYS: set[str] = {
     "5Dw3F1HMRWLKovX7bHbMhoVG3io1rsj5yQxx5Q2sLZ91zi3m",
     "5FKvdHequjtCP1F8PDkf5FGrTczbfddzfTc5Ns9QaiKLXnw8",
     "5Gjy67mW63oZBtw2zrffH1ZFEjAzEHwmNvHtRUYcsU5GsYc6",
+    "5Ct2bUTQXqdu6uRSuKAn5dkjdGBFrujqwhNyFcQksdceLFcx",
+    "5HSww4yAGUoHmKyWVrdAAsJgnR6NhXwdmEeUJMPFnquVyYSY",
+    "5EvLXu3uFfR2xQFeF4dQH6WWf5DnGVTMYXCYbYUEQRqt6s7B",
+    "5H9eTvgigw2755PbqavFETQuYoKskBijHVZR3CQz58VQ46Nn",
+    "5HNc3dYhzbxxezHQTng93DnNFaHA6FmiGF4ZkqHhxRpwLpbz",
+    "5GKPZLjofqmthLbkK1QdfAEqAkqphuhqDGyixXJwMGJXMQzT",
+    "5HT56JXiwoziTzFuE4MwiaYSAAtnvqBDfSEJeF3yFRfxLZub",
+    "5Ek2iqARKwShWtUnmoptcbGb7XR47u5xKB86D7H3rDQNarr8",
+    "5Gzo3i5yLfPA2AGhv2B98SHNry2AiG5XrZP84nn76a9HXYAj",
+    "5FHeVysfURH9t1ybExfWvNzHGZoyonngA6Rh8wVgcMubWABe",
 }
 
 REGISTRY_BYPASS_UIDS = {6}
