@@ -334,6 +334,29 @@ async def test_pending_spotcheck_with_invalid_digest_is_rejected(monkeypatch):
     remove.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_unavailable_image_size_keeps_spotcheck_queued(monkeypatch):
+    report = AsyncMock(return_value=True)
+    remove = AsyncMock(return_value=True)
+    attempt = AsyncMock()
+    monkeypatch.setattr(orchestrator, "check_image_accessible", AsyncMock(return_value=True))
+    monkeypatch.setattr(orchestrator, "fetch_image_size_gb", AsyncMock(return_value=None))
+    monkeypatch.setattr(orchestrator, "report_failed_spotcheck", report)
+    monkeypatch.setattr(orchestrator, "remove_completed_spotcheck", remove)
+    monkeypatch.setattr(orchestrator, "_attempt_spotcheck", attempt)
+
+    await orchestrator._run_single_spotcheck(
+        _spotcheck_config(),
+        batch_api=object(),
+        core_api=object(),
+        target=_target(),
+    )
+
+    report.assert_not_awaited()
+    remove.assert_not_awaited()
+    attempt.assert_not_awaited()
+
+
 def test_spotcheck_timeout_defaults_match_live_timeout(monkeypatch):
     monkeypatch.delenv("MINER_TIMEOUT_S", raising=False)
     for key, value in {
