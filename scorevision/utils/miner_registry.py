@@ -572,6 +572,12 @@ HARDCODED_BLACKLIST_HOTKEYS: set[str] = {
     "5GCByUKTkvxaDXfQCBYRzLHsbBL15rVrFM1ZZw4XFNUy2XLF",
     "5GnenZ8LnM2T3t2BX1myuq3uufCRNBUkpedTNPQc34HS9DQh",
     "5Hh5gX9P22f2b6LZ8NvVT9Fo8XqnLAmciLxfXeioapXnf8Ku",
+    "5CZfMBPvJX5twqqDfg1esyXhaNQ2Y7qLZAEgkgHGTwRubLKa",
+    "5CvaAWz33ptDzDKWi7ncnw7QEqoWbeGCFw1tiBoM7UYTRNgj",
+    "5DPr9xtuFfWLS4fukX8ZmfSCK3d2sRncgnNNNwDpbwDxinFc",
+    "5Dw3F1HMRWLKovX7bHbMhoVG3io1rsj5yQxx5Q2sLZ91zi3m",
+    "5FKvdHequjtCP1F8PDkf5FGrTczbfddzfTc5Ns9QaiKLXnw8",
+    "5Gjy67mW63oZBtw2zrffH1ZFEjAzEHwmNvHtRUYcsU5GsYc6",
 }
 
 REGISTRY_BYPASS_UIDS = {6}
