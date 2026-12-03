@@ -285,6 +285,7 @@ def pick_winner_with_tiebreak(
     min_common_challenges: int = 5,
     historical_min_failed_challenges_to_reject: int = 3,
     similarity_threshold: float = 0.05,
+    out_similar_uids: set[int] | None = None,
 ) -> int:
     legacy_single_batch = recent_challenge_scores_by_miner is None
     if recent_challenge_scores_by_miner is None:
@@ -396,6 +397,8 @@ def pick_winner_with_tiebreak(
         )
         if historical_is_similar:
             similar_uids.append(miner_uid)
+    if out_similar_uids is not None:
+        out_similar_uids.update(similar_uids)
     if len(similar_uids) == 1:
         logger.info("[window-tiebreak] No similar miners found; provisional winner %d wins", winner_uid)
         return winner_uid
