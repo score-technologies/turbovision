@@ -608,6 +608,16 @@ HARDCODED_BLACKLIST_HOTKEYS: set[str] = {
     "5Ek2iqARKwShWtUnmoptcbGb7XR47u5xKB86D7H3rDQNarr8",
     "5Gzo3i5yLfPA2AGhv2B98SHNry2AiG5XrZP84nn76a9HXYAj",
     "5FHeVysfURH9t1ybExfWvNzHGZoyonngA6Rh8wVgcMubWABe",
+    "5HdoZddrJPUiQz2GiJ8WJRJqo41MU9yoHCMbH8eftTTe33HZ",
+    "5EvWBCYc8NSvLzC4Lb6Bg82MLe3rao1SHV6oM7um7ahFfQpQ",
+    "5HDxjuSAfyL5Nwv4rxnqEhXjxVNyWKGQYsu8wBaKezDv9nz1",
+    "5H3KfsGB4ubpBgM5pFzRpSeL8DeE5R5fsCqcZ2wNCKia7sWo",
+    "5HYKTsBgWk7EsYqW9g1PBtVPXUJkqU9m5UvAMMaGVRDpgTFY",
+    "5HYH2Ni4sN6LgHNMMePnVu537bzcFhWShg1Nf5mutVufngn8",
+    "5DFhE2DH88sw2nmgFEyQMbpjaT6yhfxiKC2YEdZ64wKkCBee",
+    "5GEF4afXCgfa8chriz62dBUqZ7uJ3FgQombTUGp1ZcTANKi7",
+    "5ECFnptHKJE3xpDqiMAdCqUg5RC7XaEPzXj8ZRD9FbtnJ99A",
+    "5GRBWbpS8HuxZGT67SjR9PdJKXGiLhjsRxzKX1iSfg5XfMk8",
 }
 
 def _inactive_miners_for_element(
