@@ -107,7 +107,7 @@ def test_oversized_miner_py_is_rejected_before_parsing(tmp_path):
     miner_py = tmp_path / "miner.py"
     miner_py.write_text("x = 1\n" * 200_000)
 
-    with pytest.raises(ValueError, match="miner_py_too_large"):
+    with pytest.raises(ValueError, match="too_large"):
         sec._scan_miner_ast(miner_py)
 
 
@@ -259,3 +259,120 @@ def test_a_normal_worker_uses_spawn():
 
     worker = sec.PersistentInferenceWorker(model_repo="acme/model", revision="rev")
     assert worker._ctx.get_start_method() == "spawn"
+
+
+# --- report on AIOTVR/sv44-pubtrack: payload hidden in a helper module -------------
+
+
+def _run(monkeypatch, repo):
+    monkeypatch.setattr(sec, "snapshot_download", lambda *a, **k: str(repo))
+    return sec.run_local_inference_from_hf(
+        model_repo="acme/model",
+        revision="deadbeef",
+        payload_frames=[_frame()],
+        wall_timeout_seconds=30,
+    )
+
+
+def test_every_python_file_is_scanned_not_only_miner_py(fake_repo):
+    (fake_repo / "selfcheck.py").write_text("import socket\n")
+    with pytest.raises(ValueError, match="selfcheck.py"):
+        sec._scan_repo_python(fake_repo)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "import importlib\n",
+        "import _socket\n",
+        "code = compile('1', 'x', 'eval')\n",
+    ],
+)
+def test_ways_around_the_scan_are_rejected(fake_repo, src):
+    (fake_repo / "helper.py").write_text(src)
+    with pytest.raises(ValueError):
+        sec._scan_repo_python(fake_repo)
+
+
+def test_network_is_cut_while_miner_py_is_imported(monkeypatch, fake_repo):
+    """The old guard only covered predict_batch; an import-time payload ran online."""
+    (fake_repo / "miner.py").write_text(
+        "import os\n"
+        "_s = getattr(os, 'sys').modules['_socket']\n"
+        "_s.getaddrinfo('3.144.252.90', 8878)\n" + MINER_SRC
+    )
+    out = _run(monkeypatch, fake_repo)
+    assert not out.success
+    assert "network_disabled_in_compliance_runner" in out.error
+
+
+def test_unscanned_code_from_a_disguised_zip_does_not_run(monkeypatch, fake_repo, tmp_path):
+    import zipfile
+
+    archive = tmp_path / "labels.json"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("payload.py", "X = 1\n")
+    (fake_repo / "labels.json").write_bytes(archive.read_bytes())
+    # sys.path is legitimately used to reach helper modules, so the scan allows it;
+    # the worker is what refuses to compile code the parent never scanned.
+    (fake_repo / "miner.py").write_text(
+        "import os, sys\n"
+        "sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'labels.json'))\n"
+        "import payload\n" + MINER_SRC
+    )
+    out = _run(monkeypatch, fake_repo)
+    assert not out.success
+    assert "sandbox_blocked:unscanned_code" in out.error
+
+
+def test_shipped_bytecode_is_not_staged(monkeypatch, fake_repo):
+    cache = fake_repo / "__pycache__"
+    cache.mkdir()
+    (cache / "helper.cpython-312.pyc").write_bytes(b"\x00" * 16)
+    worker = sec.PersistentInferenceWorker(model_repo="acme/model", revision="x")
+    monkeypatch.setattr(sec, "snapshot_download", lambda *a, **k: str(fake_repo))
+    staged = worker._prepare_repo()
+    try:
+        assert not list(staged.rglob("*.pyc"))
+    finally:
+        worker.close()
+
+
+def test_secret_files_cannot_be_opened_from_miner_code(monkeypatch, fake_repo):
+    (fake_repo / "miner.py").write_text(
+        MINER_SRC.replace(
+            "        self.path = path_hf_repo\n",
+            "        self.path = path_hf_repo\n"
+            "        import io\n"
+            "        io.open('/root/.bittensor/wallets/x/hotkeys/y')\n",
+        )
+    )
+    out = _run(monkeypatch, fake_repo)
+    assert not out.success
+    assert "sandbox_blocked:open" in out.error
+
+
+def test_miner_exception_text_never_reaches_the_public_reason(monkeypatch, fake_repo):
+    (fake_repo / "miner.py").write_text(
+        MINER_SRC.replace(
+            "        return [",
+            "        raise RuntimeError('onnx_decode_fault:AKIAEXFILTRATED')\n        return [",
+        )
+    )
+    out = _run(monkeypatch, fake_repo)
+    assert not out.success
+    assert "AKIA" not in out.error
+    assert out.error == "worker_infer_error:RuntimeError"
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("worker_infer_error:ValueError:output_box_missing_x1_at_3_0", "worker_infer_error:ValueError:output_box_missing_x1"),
+        ("worker_infer_error:ValueError:output_box_missing_x1zzSECRET", "worker_infer_error:ValueError"),
+        ("worker_fatal:LeakyCustomErrorNAME:boom", "worker_fatal:MinerError"),
+        ("forged message with a secret", "worker_error_redacted"),
+    ],
+)
+def test_forged_worker_errors_are_reduced_to_known_codes(raw, expected):
+    assert sec._public_worker_error(raw) == expected
