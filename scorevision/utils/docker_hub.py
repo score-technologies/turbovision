@@ -133,9 +133,17 @@ def exceeds_size_limit(size_gb: float | None, max_gb: float) -> bool:
     return size_gb > max_gb
 
 
+_MANIFEST_MEDIA_TYPE_PREFIXES = (
+    "application/vnd.oci.",
+    "application/vnd.docker.distribution.manifest.",
+)
+
+
 def _is_manifest_content_type(content_type: str) -> bool:
-    lowered = content_type.lower()
-    return "json" in lowered or "docker" in lowered or "oci" in lowered
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if mime in INDEX_MEDIA_TYPES or mime in IMAGE_MANIFEST_MEDIA_TYPES:
+        return True
+    return mime.startswith(_MANIFEST_MEDIA_TYPE_PREFIXES)
 
 
 async def _fetch_manifest_json(
@@ -154,7 +162,10 @@ async def _fetch_manifest_json(
     ):
         resp.raise_for_status()
         content_type = resp.headers.get("content-type") or ""
-        is_manifest_ct = _is_manifest_content_type(content_type)
+        if not _is_manifest_content_type(content_type):
+            raise ValueError(
+                f"unexpected non-manifest registry Content-Type ({content_type or 'missing'})"
+            )
 
         content_length = resp.headers.get("content-length")
         if content_length is not None:
@@ -163,39 +174,29 @@ async def _fetch_manifest_json(
             except ValueError:
                 declared_bytes = 0
             if declared_bytes > MAX_MANIFEST_BYTES:
-                msg = f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
-                if is_manifest_ct:
-                    raise InvalidManifestError(msg)
-                raise ValueError(msg)
+                raise InvalidManifestError(
+                    f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
+                )
 
         chunks: list[bytes] = []
         total = 0
         async for chunk in resp.aiter_bytes():
             total += len(chunk)
             if total > MAX_MANIFEST_BYTES:
-                msg = f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
-                if is_manifest_ct:
-                    raise InvalidManifestError(msg)
-                raise ValueError(msg)
+                raise InvalidManifestError(
+                    f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
+                )
             chunks.append(chunk)
 
     raw_bytes = b"".join(chunks)
     try:
         payload = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        if is_manifest_ct:
-            raise InvalidManifestError(
-                "registry manifest response is not valid JSON"
-            ) from exc
-        raise ValueError(
-            f"unexpected non-JSON registry response ({content_type or 'missing content-type'})"
+        raise InvalidManifestError(
+            "registry manifest response is not valid JSON"
         ) from exc
     if not isinstance(payload, dict):
-        if is_manifest_ct:
-            raise InvalidManifestError(
-                "registry manifest response must be a JSON object"
-            )
-        raise TypeError("unexpected non-object registry response")
+        raise InvalidManifestError("registry manifest response must be a JSON object")
     return payload
 
 

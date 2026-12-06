@@ -511,10 +511,20 @@ async def test_fetch_image_size_streams_and_aborts_chunked_oversized_body(monkey
 
 
 @pytest.mark.asyncio
-async def test_fetch_image_size_missing_content_type_non_json_is_transient(monkeypatch):
+@pytest.mark.parametrize(
+    "headers,content",
+    [
+        ({}, b"proxy error without content-type"),
+        ({}, b'{"error":"gateway"}'),
+        ({"Content-Type": "application/json"}, b'{"error":"gateway"}'),
+    ],
+)
+async def test_fetch_image_size_non_manifest_200_is_transient(
+    monkeypatch, headers, content
+):
     orig_client = httpx.AsyncClient
     transport = httpx.MockTransport(
-        lambda _req: httpx.Response(200, content=b"proxy error without content-type")
+        lambda _req: httpx.Response(200, headers=headers, content=content)
     )
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport)
@@ -524,6 +534,30 @@ async def test_fetch_image_size_missing_content_type_non_json_is_transient(monke
     assert (
         await docker_hub.fetch_image_size_gb("ghcr.io/honest/miner", VALID_DIGEST) is None
     )
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_oci_artifact_content_type_still_fails_closed(
+    monkeypatch,
+):
+    orig_client = httpx.AsyncClient
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            headers={"Content-Type": "application/vnd.oci.artifact.manifest.v1+json"},
+            json={
+                "mediaType": "application/vnd.oci.artifact.manifest.v1+json",
+                "artifactType": "application/vnd.example.sbom+json",
+            },
+        )
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport)
+    )
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
 
 
 @pytest.mark.asyncio
