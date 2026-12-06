@@ -25,16 +25,16 @@ MAX_INDEX_UPDATE_ATTEMPTS = 5
 _INDEX_CONFLICT_BACKOFF_S = 0.05
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
-_VALID_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_VALID_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _MAX_SEGMENT_LEN = 128
 
 
 def is_audit_r2_configured(cfg: SpotcheckConfig) -> bool:
     return bool(
-        cfg.audit_r2_bucket
-        and cfg.audit_r2_account_id
-        and cfg.audit_r2_access_key_id
-        and cfg.audit_r2_secret_access_key
+        (cfg.audit_r2_bucket or "").strip()
+        and (cfg.audit_r2_account_id or "").strip()
+        and (cfg.audit_r2_access_key_id or "").strip()
+        and (cfg.audit_r2_secret_access_key or "").strip()
     )
 
 
@@ -86,11 +86,11 @@ def _is_not_found_error(exc: Exception) -> bool:
         error = response.get("Error")
         if isinstance(error, dict):
             code = str(error.get("Code") or "").strip()
-            if code in {"404", "NoSuchKey", "NotFound"}:
-                return True
+            if code:
+                return code in {"404", "NoSuchKey", "NotFound"}
         metadata = response.get("ResponseMetadata")
-        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") == 404:
-            return True
+        if isinstance(metadata, dict) and "HTTPStatusCode" in metadata:
+            return metadata.get("HTTPStatusCode") == 404
     return "NoSuchKey" in str(exc) or "Not Found" in str(exc)
 
 
@@ -100,11 +100,16 @@ def _is_precondition_failed_error(exc: Exception) -> bool:
         error = response.get("Error")
         if isinstance(error, dict):
             code = str(error.get("Code") or "").strip()
-            if code in {"412", "409", "PreconditionFailed", "ConditionalRequestConflict"}:
-                return True
+            if code:
+                return code in {
+                    "412",
+                    "409",
+                    "PreconditionFailed",
+                    "ConditionalRequestConflict",
+                }
         metadata = response.get("ResponseMetadata")
-        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") in {409, 412}:
-            return True
+        if isinstance(metadata, dict) and "HTTPStatusCode" in metadata:
+            return metadata.get("HTTPStatusCode") in {409, 412}
     msg = str(exc)
     return "PreconditionFailed" in msg or "ConditionalRequestConflict" in msg
 
@@ -120,8 +125,9 @@ def build_spotcheck_audit_key(
     clean_prefix = _normalize_prefix(prefix)
     safe_challenge = _safe_key_segment(challenge_id, fallback="unknown-challenge")
     safe_hotkey = _safe_key_segment(miner_hotkey, fallback="unknown-hotkey")
-    ts_ms = max(0, int(timestamp * 1000))
-    suffix = _safe_key_segment(unique_id or uuid.uuid4().hex[:8], fallback="0")
+    safe_ts = _safe_float(timestamp)
+    ts_ms = max(0, int((time.time() if safe_ts is None else safe_ts) * 1000))
+    suffix = _safe_key_segment(unique_id or uuid.uuid4().hex[:12], fallback="0")
     return f"{clean_prefix}/{safe_challenge}/{safe_hotkey}-{ts_ms}-{suffix}.json"
 
 
@@ -179,7 +185,8 @@ def build_spotcheck_audit_record(
 
 
 def _create_r2_client(cfg: SpotcheckConfig):
-    if not _VALID_ACCOUNT_ID_RE.fullmatch(cfg.audit_r2_account_id):
+    account_id = (cfg.audit_r2_account_id or "").strip()
+    if not _VALID_ACCOUNT_ID_RE.fullmatch(account_id):
         raise ValueError("Invalid audit_r2_account_id format")
 
     from aiobotocore.session import get_session
@@ -188,9 +195,9 @@ def _create_r2_client(cfg: SpotcheckConfig):
     session = get_session()
     return session.create_client(
         "s3",
-        endpoint_url=f"https://{cfg.audit_r2_account_id}.r2.cloudflarestorage.com",
-        aws_access_key_id=cfg.audit_r2_access_key_id,
-        aws_secret_access_key=cfg.audit_r2_secret_access_key,
+        endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+        aws_access_key_id=cfg.audit_r2_access_key_id.strip(),
+        aws_secret_access_key=cfg.audit_r2_secret_access_key.strip(),
         region_name="auto",
         config=BotoConfig(connect_timeout=10, read_timeout=15),
     )
@@ -261,15 +268,23 @@ async def _put_conditional_object(
         if_match=if_match,
         if_none_match=if_none_match,
     ) as injected_via_events:
-        if not injected_via_events:
+        if not injected_via_events and (if_match or if_none_match):
             sig = inspect.signature(client.put_object)
             accepts_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD
                 for p in sig.parameters.values()
             )
-            if if_match and (accepts_var_kw or "IfMatch" in sig.parameters):
+            if if_match:
+                if not (accepts_var_kw or "IfMatch" in sig.parameters):
+                    raise RuntimeError(
+                        "R2 client does not support conditional If-Match PutObject"
+                    )
                 kwargs["IfMatch"] = if_match
-            if if_none_match and (accepts_var_kw or "IfNoneMatch" in sig.parameters):
+            if if_none_match:
+                if not (accepts_var_kw or "IfNoneMatch" in sig.parameters):
+                    raise RuntimeError(
+                        "R2 client does not support conditional If-None-Match PutObject"
+                    )
                 kwargs["IfNoneMatch"] = if_none_match
         await asyncio.wait_for(client.put_object(**kwargs), timeout=timeout_s)
 
@@ -283,7 +298,8 @@ async def _append_index_key(
     timeout_s: float,
     max_attempts: int = MAX_INDEX_UPDATE_ATTEMPTS,
 ) -> bool:
-    for attempt in range(1, max(1, max_attempts) + 1):
+    effective_attempts = max(1, max_attempts)
+    for attempt in range(1, effective_attempts + 1):
         response: dict[str, Any] | None = None
         try:
             response = await asyncio.wait_for(
@@ -301,6 +317,12 @@ async def _append_index_key(
             raw_etag = response.get("ETag")
             etag = str(raw_etag).strip() if raw_etag else None
             raw = await _read_body_bytes(response, timeout_s=timeout_s)
+            if not etag:
+                logger.warning(
+                    "Existing audit index %s response missing ETag; skipping unconditional overwrite",
+                    index_key,
+                )
+                return False
             try:
                 parsed = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -339,7 +361,7 @@ async def _append_index_key(
         except Exception as exc:
             if not _is_precondition_failed_error(exc):
                 raise
-            if attempt >= max_attempts:
+            if attempt >= effective_attempts:
                 logger.warning(
                     "Audit index %s had concurrent write conflicts after %d attempts; giving up",
                     index_key,
@@ -408,11 +430,12 @@ async def publish_spotcheck_audit(
     body = json.dumps([record], separators=(",", ":"), allow_nan=False)
     factory = client_factory or _create_r2_client
 
+    bucket = cfg.audit_r2_bucket.strip()
     try:
         async with factory(cfg) as client:
             await asyncio.wait_for(
                 client.put_object(
-                    Bucket=cfg.audit_r2_bucket,
+                    Bucket=bucket,
                     Key=record_key,
                     Body=body,
                     ContentType="application/json",
@@ -421,12 +444,17 @@ async def publish_spotcheck_audit(
             )
             indexed = await _append_index_key(
                 client,
-                bucket=cfg.audit_r2_bucket,
+                bucket=bucket,
                 index_key=index_key,
                 new_key=record_key,
                 timeout_s=timeout_s,
             )
             if not indexed:
+                logger.warning(
+                    "Uploaded spotcheck audit shard %s, but %s was not updated",
+                    record_key,
+                    index_key,
+                )
                 return None
         logger.info(
             "Published spotcheck audit log %s (%s/%s)", record_key, status, reason

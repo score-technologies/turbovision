@@ -941,3 +941,119 @@ async def test_real_aiobotocore_signs_conditional_if_match_header():
 
     assert seen["if_match"] == b'"etag-abc"'
     assert b"if-match" in seen["auth"].lower()
+
+
+@pytest.mark.asyncio
+async def test_missing_etag_skips_unconditional_index_overwrite():
+    index_key = f"{DEFAULT_AUDIT_R2_PREFIX}/index.json"
+    original = b'["existing/key.json"]'
+
+    class _NoEtagClient(_FakeR2Client):
+        async def get_object(self, *, Bucket: str, Key: str):
+            body = _FakeBody(self.objects[Key])
+            self.bodies.append(body)
+            return {"Body": body}
+
+    fake = _NoEtagClient({index_key: original})
+    result = await audit_client.publish_spotcheck_audit(
+        _cfg(),
+        _target(),
+        status="PASS",
+        passed=True,
+        reason="score_match",
+        blacklisted=False,
+        queued_for_retry=False,
+        attempts=1,
+        client_factory=_make_client_factory(fake),
+    )
+
+    assert result is None
+    assert fake.objects[index_key] == original
+    assert all(body.closed for body in fake.bodies)
+
+
+@pytest.mark.asyncio
+async def test_client_without_conditional_put_support_fails_safely():
+    class _UnconditionalOnlyClient:
+        def __init__(self):
+            self.keys: list[str] = []
+
+        async def get_object(self, *, Bucket: str, Key: str):
+            raise _NotFoundError()
+
+        async def put_object(self, *, Bucket: str, Key: str, Body: str, ContentType: str = ""):
+            self.keys.append(Key)
+
+    fake = _UnconditionalOnlyClient()
+
+    @asynccontextmanager
+    async def _factory(_cfg):
+        yield fake
+
+    result = await audit_client.publish_spotcheck_audit(
+        _cfg(),
+        _target(),
+        status="PASS",
+        passed=True,
+        reason="score_match",
+        blacklisted=False,
+        queued_for_retry=False,
+        attempts=1,
+        client_factory=_factory,
+    )
+
+    assert result is None
+    assert not any(k.endswith("/index.json") for k in fake.keys)
+
+
+def test_error_classifiers_trust_explicit_s3_error_code():
+    class _S3Error(Exception):
+        def __init__(self, msg: str, code: str, status: int):
+            super().__init__(msg)
+            self.response = {
+                "Error": {"Code": code},
+                "ResponseMetadata": {"HTTPStatusCode": status},
+            }
+
+    assert audit_client._is_not_found_error(_S3Error("Not Found", "NoSuchBucket", 404)) is False
+    assert audit_client._is_not_found_error(_S3Error("Role Not Found", "AccessDenied", 403)) is False
+    assert audit_client._is_not_found_error(_S3Error("missing", "NoSuchKey", 404)) is True
+    assert (
+        audit_client._is_precondition_failed_error(
+            _S3Error("PreconditionFailed text", "AccessDenied", 403)
+        )
+        is False
+    )
+    assert (
+        audit_client._is_precondition_failed_error(
+            _S3Error("conflict", "PreconditionFailed", 412)
+        )
+        is True
+    )
+
+
+def test_audit_key_handles_non_finite_timestamp():
+    k_nan = audit_client.build_spotcheck_audit_key(
+        DEFAULT_AUDIT_R2_PREFIX, "c1", "5Hk", timestamp=float("nan")
+    )
+    k_inf = audit_client.build_spotcheck_audit_key(
+        DEFAULT_AUDIT_R2_PREFIX, "c1", "5Hk", timestamp=float("inf")
+    )
+    assert k_nan.endswith(".json") and "nan" not in k_nan.lower()
+    assert k_inf.endswith(".json") and "inf" not in k_inf.lower()
+
+
+@pytest.mark.asyncio
+async def test_whitespace_config_and_hyphen_account_id_rejected():
+    assert audit_client.is_audit_r2_configured(_cfg(audit_r2_bucket="   ")) is False
+    result = await audit_client.publish_spotcheck_audit(
+        _cfg(audit_r2_account_id="-leading-hyphen"),
+        _target(),
+        status="PASS",
+        passed=True,
+        reason="score_match",
+        blacklisted=False,
+        queued_for_retry=False,
+        attempts=1,
+    )
+    assert result is None
