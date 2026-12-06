@@ -9,10 +9,10 @@ async def report_failed_spotcheck(
     hotkey: str,
     reason: str,
     auth_token: str,
-) -> None:
+) -> bool:
     if not api_url:
         logger.info("No blacklist API configured, skipping report for %s", hotkey)
-        return
+        return False
 
     headers = {
         "Authorization": f"Bearer {auth_token}",
@@ -28,7 +28,9 @@ async def report_failed_spotcheck(
             )
             if response.status_code == 200:
                 logger.info("Blacklisted %s: %s", hotkey, reason)
-            else:
-                logger.warning("Blacklist request returned %d", response.status_code)
+                return True
+            logger.warning("Blacklist request returned %d", response.status_code)
+            return False
     except Exception as e:
         logger.error("Failed to blacklist %s: %s", hotkey, e)
+        return False
