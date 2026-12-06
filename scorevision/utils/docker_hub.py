@@ -10,6 +10,11 @@ GHCR_REGISTRY_URL = "https://ghcr.io/v2"
 BYTES_PER_GB = 1024**3
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_MANIFEST_DEPTH = 3
+MAX_INDEX_DESCRIPTORS = 64
+
+
+class InvalidManifestError(ValueError):
+    """Raised when a miner-controlled OCI/Docker manifest is structurally invalid."""
 
 INDEX_MEDIA_TYPES = frozenset(
     {
@@ -108,6 +113,8 @@ async def fetch_image_size_gb(
         if not token:
             return None
         return await _get_manifest_size(image_repo, reference, token)
+    except InvalidManifestError:
+        raise
     except Exception as exc:
         logger.warning("Failed to inspect image %s:%s: %s", image_repo, reference, exc)
         return None
@@ -132,9 +139,14 @@ async def _fetch_manifest_json(
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.get(url, headers=headers)
         resp.raise_for_status()
-        payload = resp.json()
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise InvalidManifestError(
+                "registry manifest response is not valid JSON"
+            ) from exc
     if not isinstance(payload, dict):
-        raise ValueError("registry manifest response must be a JSON object")
+        raise InvalidManifestError("registry manifest response must be a JSON object")
     return payload
 
 
@@ -145,18 +157,44 @@ async def _get_manifest_size(
     *,
     _depth: int = 0,
     _seen: frozenset[str] = frozenset(),
-) -> float | None:
-    if _depth > MAX_MANIFEST_DEPTH or reference in _seen:
-        return None
+) -> float:
+    if _depth > MAX_MANIFEST_DEPTH:
+        raise InvalidManifestError(
+            f"manifest nesting depth exceeded limit ({MAX_MANIFEST_DEPTH})"
+        )
+    if reference in _seen:
+        raise InvalidManifestError(f"cyclic manifest reference: {reference}")
 
     image_repo = _normalize_image_repo(image_repo)
-    manifest = await _fetch_manifest_json(image_repo, reference, token)
+    try:
+        manifest = await _fetch_manifest_json(image_repo, reference, token)
+    except httpx.HTTPStatusError as exc:
+        if (
+            _depth > 0
+            and exc.response is not None
+            and exc.response.status_code == 404
+        ):
+            raise InvalidManifestError(
+                f"referenced child manifest not found: {reference}"
+            ) from exc
+        raise
+
     media_type = str(manifest.get("mediaType") or "")
 
     if media_type in INDEX_MEDIA_TYPES or isinstance(manifest.get("manifests"), list):
+        manifests = manifest.get("manifests")
+        if not isinstance(manifests, list) or not manifests:
+            raise InvalidManifestError("manifest index contains no descriptors")
+        if len(manifests) > MAX_INDEX_DESCRIPTORS:
+            raise InvalidManifestError(
+                f"manifest index has {len(manifests)} descriptors "
+                f"(max {MAX_INDEX_DESCRIPTORS})"
+            )
         child_digest = _find_amd64_digest(manifest)
         if not child_digest:
-            return None
+            raise InvalidManifestError(
+                "manifest index has no usable linux/amd64 image descriptor"
+            )
         return await _get_manifest_size(
             image_repo,
             child_digest,
@@ -165,7 +203,19 @@ async def _get_manifest_size(
             _seen=_seen | {reference},
         )
 
-    return _sum_layer_sizes(manifest)
+    if manifest.get("artifactType"):
+        raise InvalidManifestError("artifact manifests are not runnable miner images")
+    if media_type and media_type not in IMAGE_MANIFEST_MEDIA_TYPES:
+        raise InvalidManifestError(
+            f"unsupported image manifest mediaType: {media_type}"
+        )
+
+    size_gb = _sum_layer_sizes(manifest)
+    if size_gb is None:
+        raise InvalidManifestError(
+            "image manifest has missing or invalid config/layer sizes"
+        )
+    return size_gb
 
 
 def _find_amd64_digest(index: dict) -> str | None:
@@ -232,7 +282,7 @@ def _descriptor_size(descriptor: object) -> int | None:
 def _sum_layer_sizes(manifest: dict) -> float | None:
     layers = manifest.get("layers")
     config = manifest.get("config")
-    if not isinstance(layers, list) or not isinstance(config, dict):
+    if not isinstance(layers, list) or not layers or not isinstance(config, dict):
         return None
 
     layer_sizes = [_descriptor_size(layer) for layer in layers]

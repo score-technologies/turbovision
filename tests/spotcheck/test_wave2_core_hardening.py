@@ -2,10 +2,12 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
-
+import scorevision.spotcheck.orchestrator.main as orchestrator
 import scorevision.spotcheck.orchestrator.miner_registry as orchestrator_registry
-import scorevision.utils.docker_hub as docker_hub
+from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
+from scorevision.utils import docker_hub
 from scorevision.validator.central.private_track.runner import (
     _spotcheck_image_identity,
 )
@@ -198,7 +200,8 @@ async def test_multiarch_size_rejects_index_without_amd64_image(monkeypatch):
         AsyncMock(return_value=manifest),
     )
 
-    assert await docker_hub._get_manifest_size("example/miner", "root", "token") is None
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub._get_manifest_size("example/miner", "root", "token")
 
 
 @pytest.mark.parametrize("invalid_size", [-1, True, "1024", 1.5, None])
@@ -211,6 +214,11 @@ def test_manifest_size_rejects_invalid_descriptor_sizes(invalid_size):
     assert docker_hub._sum_layer_sizes(manifest) is None
 
 
+def test_manifest_size_rejects_empty_layers():
+    manifest = {"config": {"size": 1}, "layers": []}
+    assert docker_hub._sum_layer_sizes(manifest) is None
+
+
 def test_unknown_image_size_fails_closed():
     assert docker_hub.exceeds_size_limit(None, 30.0) is True
 
@@ -218,3 +226,262 @@ def test_unknown_image_size_fails_closed():
 def test_ghcr_repository_prefix_is_normalized():
     assert docker_hub._normalize_image_repo("ghcr.io/example/miner") == "example/miner"
     assert docker_hub._normalize_image_repo("example/miner") == "example/miner"
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_raises_invalid_manifest_on_excessive_nesting(
+    monkeypatch,
+):
+    digests = [f"sha256:{str(i) * 64}" for i in range(5)]
+    index_mt = "application/vnd.oci.image.index.v1+json"
+    man_mt = "application/vnd.oci.image.manifest.v1+json"
+    manifests = {
+        digests[i]: {
+            "mediaType": index_mt,
+            "manifests": [
+                {
+                    "mediaType": index_mt if i < 3 else man_mt,
+                    "digest": digests[i + 1],
+                    "size": 512,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        }
+        for i in range(4)
+    }
+    manifests[digests[4]] = {
+        "mediaType": man_mt,
+        "config": {"size": 1024},
+        "layers": [{"size": 100 * docker_hub.BYTES_PER_GB}],
+    }
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(
+        docker_hub,
+        "_fetch_manifest_json",
+        AsyncMock(side_effect=lambda _repo, ref, _tok: manifests[ref]),
+    )
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="depth"):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", digests[0])
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_raises_invalid_manifest_on_cycle(monkeypatch):
+    d0 = "sha256:" + "1" * 64
+    d1 = "sha256:" + "2" * 64
+    index_mt = "application/vnd.oci.image.index.v1+json"
+    manifests = {
+        d0: {
+            "mediaType": index_mt,
+            "manifests": [
+                {
+                    "mediaType": index_mt,
+                    "digest": d1,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        },
+        d1: {
+            "mediaType": index_mt,
+            "manifests": [
+                {
+                    "mediaType": index_mt,
+                    "digest": d0,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        },
+    }
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(
+        docker_hub,
+        "_fetch_manifest_json",
+        AsyncMock(side_effect=lambda _repo, ref, _tok: manifests[ref]),
+    )
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="cyclic"):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", d0)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_raises_invalid_manifest_on_too_many_descriptors(
+    monkeypatch,
+):
+    manifest = {
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": VALID_DIGEST,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+            for _ in range(docker_hub.MAX_INDEX_DESCRIPTORS + 1)
+        ],
+    }
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(
+        docker_hub, "_fetch_manifest_json", AsyncMock(return_value=manifest)
+    )
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="descriptors"):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_raises_invalid_manifest_on_dangling_child_404(
+    monkeypatch,
+):
+    root = {
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": OTHER_DIGEST,
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }
+        ],
+    }
+    req = httpx.Request("GET", "https://ghcr.io/v2/evil/miner/manifests/" + OTHER_DIGEST)
+    resp_404 = httpx.Response(404, request=req)
+
+    async def fake_fetch(_repo, ref, _tok):
+        if ref == VALID_DIGEST:
+            return root
+        raise httpx.HTTPStatusError("not found", request=req, response=resp_404)
+
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(docker_hub, "_fetch_manifest_json", fake_fetch)
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="not found"):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_manifest",
+    [
+        {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "artifactType": "application/vnd.example.sbom+json",
+            "config": {"size": 10},
+            "layers": [{"size": 10}],
+        },
+        {
+            "mediaType": "application/vnd.example.bogus+json",
+            "config": {"size": 10},
+            "layers": [{"size": 10}],
+        },
+        {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"size": 10},
+            "layers": [],
+        },
+    ],
+)
+async def test_fetch_image_size_raises_invalid_manifest_on_bad_leaf(
+    monkeypatch, bad_manifest
+):
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(
+        docker_hub, "_fetch_manifest_json", AsyncMock(return_value=bad_manifest)
+    )
+
+    with pytest.raises(docker_hub.InvalidManifestError):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_returns_none_on_transient_registry_503(monkeypatch):
+    req = httpx.Request("GET", "https://ghcr.io/v2/example/miner/manifests/" + VALID_DIGEST)
+    resp_503 = httpx.Response(503, request=req)
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(
+        docker_hub,
+        "_fetch_manifest_json",
+        AsyncMock(
+            side_effect=httpx.HTTPStatusError("unavailable", request=req, response=resp_503)
+        ),
+    )
+
+    assert await docker_hub.fetch_image_size_gb("ghcr.io/example/miner", VALID_DIGEST) is None
+
+
+def _orchestrator_cfg(**overrides) -> SpotcheckConfig:
+    values = {
+        "namespace": "spotcheck",
+        "runner_image": "runner:latest",
+        "ghcr_secret": "ghcr",
+        "ghcr_token": "token",
+        "runner_image_secret": "runner-secret",
+        "match_threshold": "0.98",
+        "miner_timeout_s": "30",
+        "job_active_deadline_s": 600,
+        "job_ttl_after_finished_s": 300,
+        "spotcheck_api_url": "https://spotcheck.example",
+        "gt_api_url": "https://ground-truth.example",
+        "blacklist_api_url": "https://blacklist.example",
+        "netuid": 44,
+        "subtensor_network": "finney",
+        "allowed_video_domains": "scoredata.me",
+        "max_image_size_gb": 30.0,
+        "miner_ready_timeout_s": 720,
+        "max_spotcheck_retries": 1,
+        "max_spotchecks_per_run": 20,
+        "auth_token": "auth",
+        "test_mode": False,
+    }
+    values.update(overrides)
+    return SpotcheckConfig(**values)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("test_mode", [False, True])
+async def test_invalid_manifest_blacklists_and_dequeues_spotcheck(
+    monkeypatch, test_mode
+):
+    report = AsyncMock(return_value=True)
+    remove = AsyncMock(return_value=True)
+    fetch_gt = AsyncMock()
+    monkeypatch.setattr(
+        orchestrator, "check_image_accessible", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "fetch_image_size_gb",
+        AsyncMock(side_effect=docker_hub.InvalidManifestError("nesting depth exceeded")),
+    )
+    monkeypatch.setattr(orchestrator, "fetch_ground_truth", fetch_gt)
+    monkeypatch.setattr(orchestrator, "report_failed_spotcheck", report)
+    monkeypatch.setattr(orchestrator, "remove_completed_spotcheck", remove)
+
+    target = {
+        "miner_hotkey": "5EvilMinerHotkey",
+        "challenge_id": "challenge-nested-oci",
+        "image_repo": "ghcr.io/evil/miner",
+        "image_tag": "v1",
+        "image_digest": VALID_DIGEST,
+        "original_score": 0.99,
+    }
+    await orchestrator._run_single_spotcheck(
+        _orchestrator_cfg(test_mode=test_mode),
+        batch_api=object(),
+        core_api=object(),
+        target=target,
+    )
+
+    fetch_gt.assert_not_awaited()
+    if test_mode:
+        report.assert_not_awaited()
+        remove.assert_not_awaited()
+    else:
+        report.assert_awaited_once_with(
+            "https://blacklist.example",
+            "5EvilMinerHotkey",
+            "image_invalid_manifest",
+            "auth",
+        )
+        remove.assert_awaited_once_with(
+            "https://spotcheck.example",
+            "challenge-nested-oci",
+            "auth",
+        )
