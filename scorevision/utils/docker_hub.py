@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 
@@ -11,10 +12,15 @@ BYTES_PER_GB = 1024**3
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_MANIFEST_DEPTH = 3
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_MANIFEST_FETCHES = 16
 
 
 class InvalidManifestError(ValueError):
     """Raised when a miner-controlled OCI/Docker manifest is structurally invalid."""
+
+
+class _NoAmd64DescriptorError(InvalidManifestError):
+    """Raised when a valid OCI index contains no runnable linux/amd64 entry."""
 
 
 INDEX_MEDIA_TYPES = frozenset(
@@ -127,6 +133,11 @@ def exceeds_size_limit(size_gb: float | None, max_gb: float) -> bool:
     return size_gb > max_gb
 
 
+def _is_manifest_content_type(content_type: str) -> bool:
+    lowered = content_type.lower()
+    return "json" in lowered or "docker" in lowered or "oci" in lowered
+
+
 async def _fetch_manifest_json(
     image_repo: str,
     reference: str,
@@ -137,31 +148,54 @@ async def _fetch_manifest_json(
         "Accept": MANIFEST_ACCEPT,
     }
     url = f"{GHCR_REGISTRY_URL}/{image_repo}/manifests/{reference}"
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.get(url, headers=headers)
+    async with (
+        httpx.AsyncClient(timeout=15) as client,
+        client.stream("GET", url, headers=headers) as resp,
+    ):
         resp.raise_for_status()
-        if len(resp.content) > MAX_MANIFEST_BYTES:
+        content_type = resp.headers.get("content-type") or ""
+        is_manifest_ct = _is_manifest_content_type(content_type)
+
+        content_length = resp.headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared_bytes = int(content_length)
+            except ValueError:
+                declared_bytes = 0
+            if declared_bytes > MAX_MANIFEST_BYTES:
+                msg = f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
+                if is_manifest_ct:
+                    raise InvalidManifestError(msg)
+                raise ValueError(msg)
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > MAX_MANIFEST_BYTES:
+                msg = f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
+                if is_manifest_ct:
+                    raise InvalidManifestError(msg)
+                raise ValueError(msg)
+            chunks.append(chunk)
+
+    raw_bytes = b"".join(chunks)
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        if is_manifest_ct:
             raise InvalidManifestError(
-                f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
-            )
-        content_type = (resp.headers.get("content-type") or "").lower()
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            if (
-                not content_type
-                or "json" in content_type
-                or "docker" in content_type
-                or "oci" in content_type
-            ):
-                raise InvalidManifestError(
-                    "registry manifest response is not valid JSON"
-                ) from exc
-            raise ValueError(
-                f"unexpected non-JSON registry response ({content_type})"
+                "registry manifest response is not valid JSON"
             ) from exc
+        raise ValueError(
+            f"unexpected non-JSON registry response ({content_type or 'missing content-type'})"
+        ) from exc
     if not isinstance(payload, dict):
-        raise InvalidManifestError("registry manifest response must be a JSON object")
+        if is_manifest_ct:
+            raise InvalidManifestError(
+                "registry manifest response must be a JSON object"
+            )
+        raise TypeError("unexpected non-object registry response")
     return payload
 
 
@@ -172,6 +206,7 @@ async def _get_manifest_size(
     *,
     _depth: int = 0,
     _seen: frozenset[str] = frozenset(),
+    _budget: list[int] | None = None,
 ) -> float:
     if _depth > MAX_MANIFEST_DEPTH:
         raise InvalidManifestError(
@@ -179,6 +214,13 @@ async def _get_manifest_size(
         )
     if reference in _seen:
         raise InvalidManifestError(f"cyclic manifest reference: {reference}")
+
+    budget = _budget if _budget is not None else [MAX_MANIFEST_FETCHES]
+    if budget[0] <= 0:
+        raise InvalidManifestError(
+            f"manifest inspection exceeded {MAX_MANIFEST_FETCHES} fetches"
+        )
+    budget[0] -= 1
 
     image_repo = _normalize_image_repo(image_repo)
     try:
@@ -200,17 +242,36 @@ async def _get_manifest_size(
         manifests = manifest.get("manifests")
         if not isinstance(manifests, list) or not manifests:
             raise InvalidManifestError("manifest index contains no descriptors")
-        child_digest = _find_amd64_digest(manifest)
-        if not child_digest:
-            raise InvalidManifestError(
+        direct_digest, nested_digests = _find_amd64_candidates(manifest)
+        if direct_digest:
+            return await _get_manifest_size(
+                image_repo,
+                direct_digest,
+                token,
+                _depth=_depth + 1,
+                _seen=_seen | {reference},
+                _budget=budget,
+            )
+        if not nested_digests:
+            raise _NoAmd64DescriptorError(
                 "manifest index has no usable linux/amd64 image descriptor"
             )
-        return await _get_manifest_size(
-            image_repo,
-            child_digest,
-            token,
-            _depth=_depth + 1,
-            _seen=_seen | {reference},
+        last_error: _NoAmd64DescriptorError | None = None
+        for child_digest in nested_digests:
+            try:
+                return await _get_manifest_size(
+                    image_repo,
+                    child_digest,
+                    token,
+                    _depth=_depth + 1,
+                    _seen=_seen | {reference},
+                    _budget=budget,
+                )
+            except _NoAmd64DescriptorError as exc:
+                last_error = exc
+                continue
+        raise last_error or _NoAmd64DescriptorError(
+            "manifest index has no usable linux/amd64 image descriptor"
         )
 
     if manifest.get("artifactType"):
@@ -228,10 +289,10 @@ async def _get_manifest_size(
     return size_gb
 
 
-def _find_amd64_digest(index: dict) -> str | None:
+def _find_amd64_candidates(index: dict) -> tuple[str | None, list[str]]:
     manifests = index.get("manifests")
     if not isinstance(manifests, list):
-        return None
+        return None, []
 
     for descriptor in manifests:
         if not isinstance(descriptor, dict):
@@ -254,8 +315,10 @@ def _find_amd64_digest(index: dict) -> str | None:
                 continue
             digest = str(descriptor.get("digest") or "")
             if is_valid_image_digest(digest):
-                return digest
+                return digest, []
 
+    nested: list[str] = []
+    seen_nested: set[str] = set()
     for descriptor in manifests:
         if not isinstance(descriptor, dict):
             continue
@@ -275,9 +338,17 @@ def _find_amd64_digest(index: dict) -> str | None:
         ):
             continue
         digest = str(descriptor.get("digest") or "")
-        if is_valid_image_digest(digest):
-            return digest
-    return None
+        if is_valid_image_digest(digest) and digest not in seen_nested:
+            seen_nested.add(digest)
+            nested.append(digest)
+    return None, nested
+
+
+def _find_amd64_digest(index: dict) -> str | None:
+    direct, nested = _find_amd64_candidates(index)
+    if direct:
+        return direct
+    return nested[0] if nested else None
 
 
 def _descriptor_size(descriptor: object) -> int | None:

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+
 import scorevision.spotcheck.orchestrator.main as orchestrator
 import scorevision.spotcheck.orchestrator.miner_registry as orchestrator_registry
 from scorevision.spotcheck.orchestrator.config import SpotcheckConfig
@@ -380,6 +381,149 @@ async def test_fetch_image_size_rejects_oversized_manifest_body(monkeypatch):
 
     with pytest.raises(docker_hub.InvalidManifestError, match="exceeded"):
         await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_finds_amd64_in_second_nested_index(monkeypatch):
+    arm_idx_digest = "sha256:" + "1" * 64
+    amd_idx_digest = "sha256:" + "2" * 64
+    arm_leaf_digest = "sha256:" + "3" * 64
+    amd_leaf_digest = "sha256:" + "4" * 64
+    manifests = {
+        VALID_DIGEST: {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": arm_idx_digest,
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": amd_idx_digest,
+                },
+            ],
+        },
+        arm_idx_digest: {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": arm_leaf_digest,
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                }
+            ],
+        },
+        amd_idx_digest: {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": amd_leaf_digest,
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                }
+            ],
+        },
+        amd_leaf_digest: {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"size": 100},
+            "layers": [{"size": 3 * docker_hub.BYTES_PER_GB}],
+        },
+    }
+
+    async def fake_fetch(_repo, ref, _tok):
+        return manifests[ref]
+
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(docker_hub, "_fetch_manifest_json", fake_fetch)
+
+    size_gb = await docker_hub.fetch_image_size_gb("ghcr.io/honest/miner", VALID_DIGEST)
+    assert size_gb is not None
+    assert size_gb == pytest.approx(3.0, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_bounds_nested_index_fetch_fanout(monkeypatch):
+    monkeypatch.setattr(docker_hub, "MAX_MANIFEST_FETCHES", 4)
+    children = [f"sha256:{i:064x}" for i in range(10)]
+    root = {
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "digest": d,
+            }
+            for d in children
+        ],
+    }
+    arm_only = {
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": OTHER_DIGEST,
+                "platform": {"os": "linux", "architecture": "arm64"},
+            }
+        ],
+    }
+    calls = 0
+
+    async def fake_fetch(_repo, ref, _tok):
+        nonlocal calls
+        calls += 1
+        return root if ref == VALID_DIGEST else arm_only
+
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(docker_hub, "_fetch_manifest_json", fake_fetch)
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="fetches"):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
+    assert calls == 4
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_streams_and_aborts_chunked_oversized_body(monkeypatch):
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(docker_hub, "MAX_MANIFEST_BYTES", 64)
+    chunks_yielded = 0
+
+    class _HugeStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            for _ in range(100):
+                chunks_yielded += 1
+                yield b"a" * 32
+
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            stream=_HugeStream(),
+        )
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport)
+    )
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="exceeded"):
+        await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
+    assert chunks_yielded == 3
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_missing_content_type_non_json_is_transient(monkeypatch):
+    orig_client = httpx.AsyncClient
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, content=b"proxy error without content-type")
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport)
+    )
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+
+    assert (
+        await docker_hub.fetch_image_size_gb("ghcr.io/honest/miner", VALID_DIGEST) is None
+    )
 
 
 @pytest.mark.asyncio
