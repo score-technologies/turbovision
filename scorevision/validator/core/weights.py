@@ -754,20 +754,22 @@ def _ranked_private_rows(
         is_winner_row = winner_uid is not None and int(row.get("uid", -1)) == int(winner_uid)
         if not is_winner_row and row.get("tiebreak_clone"):
             continue
+        coldkey = ""
         if dedupe_coldkeys:
             coldkey = str(row.get("coldkey") or "").strip()
             if enforce_non_empty_coldkey and not coldkey and not is_winner_row:
                 continue
-            if coldkey:
-                if coldkey in seen_coldkeys:
-                    continue
-                seen_coldkeys.add(coldkey)
+            if coldkey and coldkey in seen_coldkeys:
+                continue
+        digest = ""
         if dedupe_image_digests:
             digest = str(row.get("image_digest") or "").strip()
-            if digest:
-                if digest in seen_digests:
-                    continue
-                seen_digests.add(digest)
+            if digest and digest in seen_digests:
+                continue
+        if dedupe_coldkeys and coldkey:
+            seen_coldkeys.add(coldkey)
+        if dedupe_image_digests and digest:
+            seen_digests.add(digest)
         selected_rows.append(row)
         if len(selected_rows) >= len(PRIVATE_TRACK_RANKED_WEIGHT_SHARES):
             break

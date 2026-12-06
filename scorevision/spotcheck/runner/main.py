@@ -136,25 +136,35 @@ def predictions_match(
     if not orig_list or not spot_list:
         return False
 
-    # Order-independent closest-frame greedy matching within ±2 frames.
-    candidate_pairs: list[tuple[int, int, int]] = []
-    for o_idx, op in enumerate(orig_list):
-        for s_idx, sp in enumerate(spot_list):
-            if sp.action == op.action:
-                dist = abs(sp.frame - op.frame)
-                if dist <= 2:
-                    candidate_pairs.append((dist, o_idx, s_idx))
-    candidate_pairs.sort()
+    # Exact order-independent maximum-cardinality matching within ±2 frames
+    # per action class (two-pointer scan on sorted frame indices is optimal
+    # for convex unit-interval bipartite graphs).
+    orig_by_action: dict[object, list[int]] = {}
+    for op in orig_list:
+        orig_by_action.setdefault(op.action, []).append(op.frame)
+    spot_by_action: dict[object, list[int]] = {}
+    for sp in spot_list:
+        spot_by_action.setdefault(sp.action, []).append(sp.frame)
 
-    used_orig: set[int] = set()
-    used_spot: set[int] = set()
     matched = 0
-    for _dist, o_idx, s_idx in candidate_pairs:
-        if o_idx in used_orig or s_idx in used_spot:
+    for action, orig_frames in orig_by_action.items():
+        spot_frames = spot_by_action.get(action)
+        if not spot_frames:
             continue
-        used_orig.add(o_idx)
-        used_spot.add(s_idx)
-        matched += 1
+        sorted_orig = sorted(orig_frames)
+        sorted_spot = sorted(spot_frames)
+        o_idx = 0
+        s_idx = 0
+        while o_idx < len(sorted_orig) and s_idx < len(sorted_spot):
+            diff = sorted_orig[o_idx] - sorted_spot[s_idx]
+            if abs(diff) <= 2:
+                matched += 1
+                o_idx += 1
+                s_idx += 1
+            elif diff < -2:
+                o_idx += 1
+            else:
+                s_idx += 1
 
     union = len(orig_list) + len(spot_list) - matched
     jaccard = matched / union if union else 1.0

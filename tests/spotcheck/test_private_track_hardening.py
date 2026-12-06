@@ -1151,3 +1151,224 @@ async def test_pending_client_handles_null_gt_type_and_checker_job_enforces_sign
     assert env_map["IMAGE_URL"].value == "http://video-proxy/card.jpg"
     assert env_map["SPOTCHECK_SIGNING_SEED"].value_from.secret_key_ref.name == "spotcheck-signer"
     assert env_map["SPOTCHECK_SIGNING_SEED"].value_from.secret_key_ref.key == "seed"
+
+
+def test_ranked_private_rows_records_coldkey_only_after_digest_dedupe():
+    from scorevision.validator.core import weights as weights_mod
+
+    rows = [
+        {
+            "uid": 1,
+            "hotkey": "hk-1",
+            "coldkey": "ck-A",
+            "image_digest": "sha256:" + "1" * 64,
+            "avg_score": 0.90,
+            "samples": 20,
+        },
+        {
+            # New coldkey ck-B, but duplicates uid 1's image digest -> must be skipped
+            # WITHOUT burning ck-B!
+            "uid": 2,
+            "hotkey": "hk-2",
+            "coldkey": "ck-B",
+            "image_digest": "sha256:" + "1" * 64,
+            "avg_score": 0.88,
+            "samples": 20,
+        },
+        {
+            # Same coldkey ck-B, unique digest -> MUST be selected for Rank 2!
+            "uid": 3,
+            "hotkey": "hk-3",
+            "coldkey": "ck-B",
+            "image_digest": "sha256:" + "2" * 64,
+            "avg_score": 0.80,
+            "samples": 20,
+        },
+    ]
+
+    ranked = weights_mod._ranked_private_rows(
+        rows,
+        min_samples=10,
+        dedupe_coldkeys=True,
+        dedupe_image_digests=True,
+    )
+    assert [r["uid"] for r in ranked] == [1, 3]
+
+
+def test_soccer_predictions_match_uses_maximum_cardinality_matching():
+    from types import SimpleNamespace
+
+    from scorevision.spotcheck.runner.main import predictions_match
+    from scorevision.utils.schemas import FramePrediction
+
+    # Counterexample where shortest-edge greedy picks (2->3) and leaves 1 match
+    # instead of the valid 2-edge assignment (2->0, 4->3).
+    orig = [
+        FramePrediction(frame=2, action="pass", confidence=0.9),
+        FramePrediction(frame=4, action="pass", confidence=0.9),
+    ]
+    spot = [
+        FramePrediction(frame=0, action="pass", confidence=0.9),
+        FramePrediction(frame=3, action="pass", confidence=0.9),
+    ]
+    resp = SimpleNamespace(predictions=spot)
+    cfg_exact = SimpleNamespace(
+        groundtruth_type="soccer_action",
+        prediction_match_threshold=1.0,
+        require_original_predictions=True,
+    )
+    assert predictions_match(orig, resp, cfg_exact) is True
+    assert predictions_match(list(reversed(orig)), resp, cfg_exact) is True
+
+    # Cross-action frames must never match.
+    wrong_action = SimpleNamespace(
+        predictions=[
+            FramePrediction(frame=0, action="shot", confidence=0.9),
+            FramePrediction(frame=3, action="pass", confidence=0.9),
+        ]
+    )
+    cfg_default = SimpleNamespace(
+        groundtruth_type="soccer_action",
+        prediction_match_threshold=0.85,
+        require_original_predictions=True,
+    )
+    assert predictions_match(orig, wrong_action, cfg_default) is False
+
+
+@pytest.mark.asyncio
+async def test_oversized_miner_predictions_fail_closed_before_configmap(monkeypatch):
+    from unittest.mock import MagicMock
+
+    core_api = MagicMock()
+    batch_api = MagicMock()
+    monkeypatch.setattr(orchestrator, "MAX_CONFIGMAP_PAYLOAD_BYTES", 1_000)
+    monkeypatch.setattr(orchestrator, "MAX_ORIGINAL_PREDICTIONS_PAYLOAD_BYTES", 700)
+    monkeypatch.setattr(orchestrator, "MIN_CONFIGMAP_PREDICTIONS_HEADROOM_BYTES", 100)
+
+    target = {
+        "miner_hotkey": "5PadMiner",
+        "challenge_id": "c-pad",
+        "image_repo": "ghcr.io/evil/pad",
+        "image_tag": "v1",
+        "image_digest": "sha256:" + "a" * 64,
+        "video_url": "https://scoredata.me/clip.mp4",
+        "original_score": 0.5,
+        "original_predictions": [{"frame": i, "action": "pad_" * 10} for i in range(40)],
+    }
+
+    reason = await orchestrator._attempt_spotcheck(
+        _spotcheck_config(enable_network_policy=False),
+        batch_api,
+        core_api,
+        target,
+        ground_truth_json="[]",
+    )
+    assert reason == "spotcheck_payload_too_large"
+    assert reason not in orchestrator.INFRASTRUCTURE_REASONS
+    core_api.create_namespaced_config_map.assert_not_called()
+
+    # Oversized validator ground truth must remain infrastructure_failure (never blame miner).
+    small_target = {**target, "original_predictions": [{"frame": 1, "action": "pass"}]}
+    gt_reason = await orchestrator._attempt_spotcheck(
+        _spotcheck_config(enable_network_policy=False),
+        batch_api,
+        core_api,
+        small_target,
+        ground_truth_json="[" + "1," * 500 + "1]",
+    )
+    assert gt_reason == "infrastructure_failure"
+
+
+@pytest.mark.asyncio
+async def test_missing_signing_secret_or_checker_config_error_is_infra_failure(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    batch_api = MagicMock()
+    core_api = MagicMock()
+    core_api.read_namespaced_secret.return_value = SimpleNamespace(data={}, string_data=None)
+
+    target = {
+        "miner_hotkey": "5HonestMiner",
+        "challenge_id": "c-sec",
+        "image_repo": "ghcr.io/honest/miner",
+        "image_tag": "v1",
+        "image_digest": "sha256:" + "b" * 64,
+        "video_url": "https://scoredata.me/clip.mp4",
+        "original_score": 0.8,
+    }
+    cfg = _spotcheck_config(
+        enable_network_policy=False,
+        disable_miner_auth=False,
+        signing_secret_name="missing-seed-secret",
+    )
+
+    reason = await orchestrator._attempt_spotcheck(cfg, batch_api, core_api, target, "[]")
+    assert reason == "infrastructure_failure"
+    batch_api.create_namespaced_job.assert_not_called()
+
+    # When RBAC blocks pre-flight secret read (403), CreateContainerConfigError on checker pod
+    # must still classify as infrastructure_failure instead of blacklisting the miner.
+    class _Forbidden(Exception):
+        status = 403
+
+    core_api.read_namespaced_secret.side_effect = _Forbidden("forbidden")
+    checker_pod = SimpleNamespace(
+        status=SimpleNamespace(
+            container_statuses=[
+                SimpleNamespace(
+                    state=SimpleNamespace(
+                        waiting=SimpleNamespace(reason="CreateContainerConfigError")
+                    )
+                )
+            ],
+            init_container_statuses=[],
+            conditions=[],
+        )
+    )
+    core_api.list_namespaced_pod.return_value = SimpleNamespace(items=[checker_pod])
+    monkeypatch.setattr(orchestrator, "create_miner_job", MagicMock())
+    monkeypatch.setattr(orchestrator, "create_miner_service", MagicMock())
+    monkeypatch.setattr(orchestrator, "wait_for_miner_ready", MagicMock(return_value=True))
+    monkeypatch.setattr(orchestrator, "submit_job", MagicMock(return_value="checker-job"))
+    monkeypatch.setattr(orchestrator, "wait_for_completion", MagicMock(return_value="Timeout"))
+    monkeypatch.setattr(orchestrator, "read_checker_result", MagicMock(return_value=None))
+    monkeypatch.setattr(orchestrator, "cleanup_job", MagicMock())
+    monkeypatch.setattr(orchestrator, "cleanup_miner", MagicMock())
+
+    reason2 = await orchestrator._attempt_spotcheck(cfg, batch_api, core_api, target, "[]")
+    assert reason2 == "infrastructure_failure"
+
+
+def test_build_pending_spotcheck_preserves_empty_tag_from_image_identity():
+    import scorevision.validator.central.private_track.runner as pt_runner
+    from scorevision.validator.central.private_track.registry import RegisteredMiner
+
+    digest = "sha256:" + "c" * 64
+    miner = RegisteredMiner(
+        uid=7,
+        hotkey="5Miner",
+        ip="1.2.3.4",
+        port=8000,
+        image_repo="ghcr.io/example/miner",
+        image_tag="old-tag",
+        image_digest=digest,
+        commit_block=100,
+    )
+    chosen = {
+        "challenge_id": "ch-1",
+        "video_url": "https://scoredata.me/v.mp4",
+        "score": 0.75,
+        "image_repo": "ghcr.io/example/miner",
+        "image_tag": "",
+        "image_digest": digest,
+        "scoring_version": 1,
+    }
+    sc = pt_runner._build_pending_spotcheck(
+        chosen,
+        miner,
+        "5Coldkey",
+        image_identity=("ghcr.io/example/miner", "", digest),
+    )
+    assert sc.miner_image_tag == ""
+    assert sc.miner_image_digest == digest

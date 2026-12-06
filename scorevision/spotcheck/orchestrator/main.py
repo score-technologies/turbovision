@@ -311,6 +311,19 @@ async def _run_single_spotcheck(
 
 INLINE_ENV_PAYLOAD_LIMIT_BYTES = 32_768
 HARD_ENV_PAYLOAD_LIMIT_BYTES = 64_000
+# Leave >148 KiB headroom below Kubernetes' 1 MiB (1,048,576-byte) ConfigMap limit.
+MAX_CONFIGMAP_PAYLOAD_BYTES = 900_000
+MAX_ORIGINAL_PREDICTIONS_PAYLOAD_BYTES = 700_000
+MIN_CONFIGMAP_PREDICTIONS_HEADROOM_BYTES = 64_000
+CHECKER_INFRA_WAITING_REASONS = frozenset(
+    {
+        "CreateContainerConfigError",
+        "CreateContainerError",
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "InvalidImageName",
+    }
+)
 
 
 async def _attempt_spotcheck(
@@ -358,7 +371,31 @@ async def _attempt_spotcheck(
         else ""
     )
 
-    payload_bytes = len(ground_truth_json.encode()) + len(orig_preds_json.encode())
+    gt_bytes = len(ground_truth_json.encode("utf-8"))
+    orig_bytes = len(orig_preds_json.encode("utf-8"))
+    payload_bytes = gt_bytes + orig_bytes
+    if gt_bytes > MAX_CONFIGMAP_PAYLOAD_BYTES - MIN_CONFIGMAP_PREDICTIONS_HEADROOM_BYTES:
+        logger.error(
+            "Ground truth payload (%d bytes) exceeds safe ConfigMap limit (%d bytes)",
+            gt_bytes,
+            MAX_CONFIGMAP_PAYLOAD_BYTES,
+        )
+        return "infrastructure_failure"
+    max_orig_bytes = min(
+        MAX_ORIGINAL_PREDICTIONS_PAYLOAD_BYTES,
+        MAX_CONFIGMAP_PAYLOAD_BYTES - gt_bytes,
+    )
+    if orig_bytes > max_orig_bytes:
+        logger.warning(
+            "Miner original_predictions payload (%d bytes) exceeds safe spotcheck limit (%d bytes)",
+            orig_bytes,
+            max_orig_bytes,
+        )
+        return "spotcheck_payload_too_large"
+
+    if not _validate_signing_secret(core_api, cfg):
+        return "infrastructure_failure"
+
     payload_configmap = None
     payload_configmap_name = ""
     if payload_bytes > INLINE_ENV_PAYLOAD_LIMIT_BYTES:
@@ -441,6 +478,14 @@ async def _attempt_spotcheck(
         if status == "Complete" and result and result.get("status") == "PASS":
             return None
 
+        if result is None and _is_checker_config_failure(core_api, spotcheck_id, cfg.namespace):
+            logger.error(
+                "Checker pod %s failed due to startup/configuration error; "
+                "classifying as infrastructure_failure",
+                spotcheck_id,
+            )
+            return "infrastructure_failure"
+
         return _failure_reason(status, result)
     finally:
         if checker_job_name:
@@ -471,6 +516,84 @@ async def _attempt_spotcheck(
                     policy_name,
                     cfg.namespace,
                 )
+
+
+def _validate_signing_secret(core_api: k8s.CoreV1Api, cfg: SpotcheckConfig) -> bool:
+    if not cfg.signing_secret_name:
+        return True
+    reader = getattr(core_api, "read_namespaced_secret", None)
+    if not callable(reader):
+        return True
+    try:
+        secret = reader(cfg.signing_secret_name, cfg.namespace)
+    except Exception as exc:
+        if getattr(exc, "status", None) == 403:
+            logger.warning(
+                "Orchestrator lacks RBAC to read signing Secret %s/%s; "
+                "relying on checker pod status inspection",
+                cfg.namespace,
+                cfg.signing_secret_name,
+            )
+            return True
+        logger.error(
+            "Signing Secret %s/%s could not be read: %s",
+            cfg.namespace,
+            cfg.signing_secret_name,
+            exc,
+        )
+        return False
+
+    data = getattr(secret, "data", None)
+    string_data = getattr(secret, "string_data", None)
+    if data is None and string_data is None:
+        logger.error(
+            "Signing Secret %s/%s has no data (missing 'seed' key)",
+            cfg.namespace,
+            cfg.signing_secret_name,
+        )
+        return False
+    if isinstance(data, dict) or isinstance(string_data, dict):
+        has_seed = bool(
+            (isinstance(data, dict) and data.get("seed"))
+            or (isinstance(string_data, dict) and string_data.get("seed"))
+        )
+        if not has_seed:
+            logger.error(
+                "Signing Secret %s/%s is missing non-empty 'seed' key",
+                cfg.namespace,
+                cfg.signing_secret_name,
+            )
+            return False
+    return True
+
+
+def _is_checker_config_failure(
+    core_api: k8s.CoreV1Api,
+    spotcheck_id: str,
+    namespace: str,
+) -> bool:
+    selector = f"spotcheck-id={spotcheck_id},role=checker"
+    try:
+        pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
+        for pod in pods.items:
+            statuses = list(pod.status.container_statuses or []) + list(
+                pod.status.init_container_statuses or []
+            )
+            for status in statuses:
+                if status.state and status.state.waiting:
+                    reason = status.state.waiting.reason or ""
+                    if reason in CHECKER_INFRA_WAITING_REASONS:
+                        return True
+            for cond in pod.status.conditions or []:
+                if (
+                    cond.type == "PodScheduled"
+                    and cond.status == "False"
+                    and cond.reason == "Unschedulable"
+                ):
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def _is_image_pull_failure(
