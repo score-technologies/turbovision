@@ -1163,7 +1163,7 @@ def test_ranked_private_rows_records_coldkey_only_after_digest_dedupe():
             "coldkey": "ck-A",
             "image_digest": "sha256:" + "1" * 64,
             "avg_score": 0.90,
-            "samples": 20,
+            "n_challenges": 20,
         },
         {
             # New coldkey ck-B, but duplicates uid 1's image digest -> must be skipped
@@ -1173,7 +1173,7 @@ def test_ranked_private_rows_records_coldkey_only_after_digest_dedupe():
             "coldkey": "ck-B",
             "image_digest": "sha256:" + "1" * 64,
             "avg_score": 0.88,
-            "samples": 20,
+            "n_challenges": 20,
         },
         {
             # Same coldkey ck-B, unique digest -> MUST be selected for Rank 2!
@@ -1182,7 +1182,7 @@ def test_ranked_private_rows_records_coldkey_only_after_digest_dedupe():
             "coldkey": "ck-B",
             "image_digest": "sha256:" + "2" * 64,
             "avg_score": 0.80,
-            "samples": 20,
+            "n_challenges": 20,
         },
     ]
 
