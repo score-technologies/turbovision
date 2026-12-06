@@ -800,11 +800,11 @@ async def test_orchestrator_network_policy_fail_closed_and_large_payload_configm
     monkeypatch.setattr(orchestrator, "create_miner_job", Mock())
     monkeypatch.setattr(orchestrator, "create_miner_service", Mock())
     monkeypatch.setattr(orchestrator, "wait_for_miner_ready", Mock(return_value=False))
-    monkeypatch.setattr(
-        orchestrator,
-        "cleanup_miner",
-        Mock(side_effect=lambda *_a, **_kw: call_order.append("cleanup_miner")),
-    )
+    def _fake_cleanup(*_a, **_kw) -> bool:
+        call_order.append("cleanup_miner")
+        return True
+
+    monkeypatch.setattr(orchestrator, "cleanup_miner", Mock(side_effect=_fake_cleanup))
 
     reason = await orchestrator._attempt_spotcheck(
         _spotcheck_config(enable_network_policy=True),
@@ -1372,3 +1372,182 @@ def test_build_pending_spotcheck_preserves_empty_tag_from_image_identity():
     )
     assert sc.miner_image_tag == ""
     assert sc.miner_image_digest == digest
+
+
+def test_cleanup_miner_returns_false_unless_job_and_pods_confirmed_gone():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from scorevision.spotcheck.orchestrator.job_executor import cleanup_miner
+
+    # 1. Job deleted + empty pod list -> True
+    batch = MagicMock()
+    core = MagicMock()
+    core.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+    assert (
+        cleanup_miner(
+            batch,
+            core,
+            "miner-job",
+            "miner-svc",
+            "spotcheck",
+            spotcheck_id="sc1",
+            wait_for_pod_termination_s=0,
+        )
+        is True
+    )
+
+    # 2. Job delete raises non-404 -> False even if pod list looks empty
+    batch.delete_namespaced_job.side_effect = RuntimeError("api error")
+    assert (
+        cleanup_miner(
+            batch,
+            core,
+            "miner-job",
+            "miner-svc",
+            "spotcheck",
+            spotcheck_id="sc1",
+            wait_for_pod_termination_s=0,
+        )
+        is False
+    )
+
+    # 3. Job delete returns 404 (never created) + pods empty -> True
+    class _NotFound(Exception):
+        status = 404
+
+    batch.delete_namespaced_job.side_effect = _NotFound("gone")
+    assert (
+        cleanup_miner(
+            batch,
+            core,
+            "miner-job",
+            "miner-svc",
+            "spotcheck",
+            spotcheck_id="sc1",
+            wait_for_pod_termination_s=0,
+        )
+        is True
+    )
+
+    # 4. Miner pod still present after wait -> False
+    batch.delete_namespaced_job.side_effect = None
+    core.list_namespaced_pod.return_value = SimpleNamespace(items=[object()])
+    assert (
+        cleanup_miner(
+            batch,
+            core,
+            "miner-job",
+            "miner-svc",
+            "spotcheck",
+            spotcheck_id="sc1",
+            wait_for_pod_termination_s=0,
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_network_policy_is_retained_when_miner_cleanup_unconfirmed(monkeypatch):
+    from unittest.mock import MagicMock
+
+    net_api = MagicMock()
+    core_api = MagicMock()
+    core_api.networking_api = net_api
+    batch_api = MagicMock()
+
+    monkeypatch.setattr(orchestrator, "create_miner_job", MagicMock())
+    monkeypatch.setattr(orchestrator, "create_miner_service", MagicMock())
+    monkeypatch.setattr(orchestrator, "wait_for_miner_ready", MagicMock(return_value=False))
+    monkeypatch.setattr(orchestrator, "_is_image_pull_failure", MagicMock(return_value=False))
+    monkeypatch.setattr(orchestrator, "_is_pod_unschedulable", MagicMock(return_value=False))
+    monkeypatch.setattr(orchestrator, "cleanup_miner", MagicMock(return_value=False))
+
+    target = {
+        "miner_hotkey": "5Miner",
+        "challenge_id": "c-netpol",
+        "image_repo": "ghcr.io/example/miner",
+        "image_tag": "v1",
+        "image_digest": "sha256:" + "d" * 64,
+        "video_url": "https://scoredata.me/v.mp4",
+        "original_score": 0.5,
+    }
+    await orchestrator._attempt_spotcheck(
+        _spotcheck_config(enable_network_policy=True),
+        batch_api,
+        core_api,
+        target,
+        "[]",
+    )
+
+    net_api.create_namespaced_network_policy.assert_called_once()
+    net_api.delete_namespaced_network_policy.assert_not_called()
+
+
+def test_validate_signing_secret_rejects_unusable_seeds_and_accepts_valid():
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    cfg = _spotcheck_config(disable_miner_auth=False, signing_secret_name="signer-secret")
+    core_api = MagicMock()
+
+    def _b64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    # Whitespace-only seed
+    core_api.read_namespaced_secret.return_value = SimpleNamespace(
+        data={"seed": _b64("   \n\t  ")}, string_data=None
+    )
+    assert orchestrator._validate_signing_secret(core_api, cfg) is False
+
+    # Invalid base64
+    core_api.read_namespaced_secret.return_value = SimpleNamespace(
+        data={"seed": "!!!not-base64!!!"}, string_data=None
+    )
+    assert orchestrator._validate_signing_secret(core_api, cfg) is False
+
+    # Malformed hex seed (cannot construct Keypair)
+    core_api.read_namespaced_secret.return_value = SimpleNamespace(
+        data={"seed": _b64("0xdeadbeef")}, string_data=None
+    )
+    assert orchestrator._validate_signing_secret(core_api, cfg) is False
+
+    # Valid 32-byte hex seed
+    valid_seed = "0x" + "11" * 32
+    core_api.read_namespaced_secret.return_value = SimpleNamespace(
+        data={"seed": _b64(valid_seed)}, string_data=None
+    )
+    assert orchestrator._validate_signing_secret(core_api, cfg) is True
+
+
+def test_runner_main_reports_infrastructure_failure_on_bad_signing_seed(monkeypatch, capsys):
+    import json
+
+    from scorevision.spotcheck.runner import main as runner_main
+
+    secret_marker = "0xbad_secret_seed_value_do_not_leak"
+    monkeypatch.setenv("CHALLENGE_ID", "ch-seed")
+    monkeypatch.setenv("MINER_HOTKEY", "5HonestMiner")
+    monkeypatch.setenv("VIDEO_URL", "http://video-proxy/v.mp4")
+    monkeypatch.setenv("GROUND_TRUTH_JSON", "[]")
+    monkeypatch.setenv("ORIGINAL_SCORE", "0.5")
+    monkeypatch.setenv("REQUIRE_SIGNING_KEYPAIR", "true")
+    monkeypatch.setenv("SPOTCHECK_SIGNING_SEED", secret_marker)
+
+    with pytest.raises(SystemExit) as exc_info:
+        runner_main.main()
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert secret_marker not in out
+    parsed = json.loads(out.strip().splitlines()[-1])
+    assert parsed["status"] == "FAIL"
+    assert parsed["reason"] == "infrastructure_failure"
+
+    # Whitespace-only seed with REQUIRE_SIGNING_KEYPAIR=true also emits infrastructure_failure.
+    monkeypatch.setenv("SPOTCHECK_SIGNING_SEED", "   ")
+    with pytest.raises(SystemExit) as exc_info2:
+        runner_main.main()
+    assert exc_info2.value.code == 1
+    parsed2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert parsed2["reason"] == "infrastructure_failure"

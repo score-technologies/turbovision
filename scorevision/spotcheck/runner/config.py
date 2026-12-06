@@ -101,11 +101,19 @@ def _parse_original_predictions(raw_preds: Any, gt_type: str) -> GroundTruthPayl
 
 def _load_signing_keypair() -> Any:
     seed = os.environ.get("SPOTCHECK_SIGNING_SEED", "").strip()
-    if seed:
-        from bittensor_wallet import Keypair
+    require_signing = os.environ.get("REQUIRE_SIGNING_KEYPAIR", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if not seed:
+        if require_signing:
+            raise ValueError("SPOTCHECK_SIGNING_SEED is required and cannot be empty")
+        return None
 
-        return Keypair.create_from_seed(seed)
-    return None
+    from bittensor_wallet import Keypair
+
+    return Keypair.create_from_seed(seed)
 
 
 @dataclass(frozen=True)

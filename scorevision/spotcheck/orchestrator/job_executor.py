@@ -115,7 +115,9 @@ def cleanup_miner(
     *,
     spotcheck_id: str | None = None,
     wait_for_pod_termination_s: int = 30,
-) -> None:
+) -> bool:
+    """Delete the miner Job and Service and return True iff termination is confirmed."""
+    job_deleted = False
     try:
         batch_api.delete_namespaced_job(
             miner_job_name,
@@ -123,26 +125,48 @@ def cleanup_miner(
             propagation_policy="Foreground",
         )
         logger.info("Deleted miner Job: %s", miner_job_name)
+        job_deleted = True
     except Exception as exc:
-        logger.warning("Failed to delete miner Job %s: %s", miner_job_name, exc)
+        if getattr(exc, "status", None) == 404:
+            job_deleted = True
+        else:
+            logger.warning("Failed to delete miner Job %s: %s", miner_job_name, exc)
 
-    if spotcheck_id and wait_for_pod_termination_s > 0:
+    pods_gone = False
+    if spotcheck_id:
         selector = f"spotcheck-id={spotcheck_id},role=miner"
-        deadline = time.monotonic() + wait_for_pod_termination_s
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + max(0, wait_for_pod_termination_s)
+        while True:
             try:
                 pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
-                if not getattr(pods, "items", None):
+                items = getattr(pods, "items", None)
+                if isinstance(items, (list, tuple)) and len(items) == 0:
+                    pods_gone = True
                     break
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Failed to verify miner pod termination for %s: %s",
+                    spotcheck_id,
+                    exc,
+                )
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Miner pods for %s still not confirmed terminated after %ds",
+                    spotcheck_id,
+                    max(0, wait_for_pod_termination_s),
+                )
                 break
             time.sleep(1)
+    else:
+        pods_gone = job_deleted
 
     try:
         core_api.delete_namespaced_service(service_name, namespace)
         logger.info("Deleted miner Service: %s", service_name)
     except Exception as exc:
         logger.warning("Failed to delete miner Service %s: %s", service_name, exc)
+
+    return job_deleted and pods_gone
 
 
 def submit_job(batch_api: k8s.BatchV1Api, job: k8s.V1Job) -> str:

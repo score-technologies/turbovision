@@ -341,6 +341,8 @@ def build_checker_job(
             checker_env.append(k8s.V1EnvVar(name="IMAGE_URL", value=video_url))
     if pillar_weights_json:
         checker_env.append(k8s.V1EnvVar(name="PILLAR_WEIGHTS_JSON", value=pillar_weights_json))
+    if not cfg.disable_miner_auth:
+        checker_env.append(k8s.V1EnvVar(name="REQUIRE_SIGNING_KEYPAIR", value="true"))
     if cfg.signing_secret_name:
         checker_env.append(
             k8s.V1EnvVar(

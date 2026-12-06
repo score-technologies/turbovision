@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import json
 import logging
 from urllib.parse import urlparse, urlunparse
@@ -434,6 +436,7 @@ async def _attempt_spotcheck(
     checker_job_name = None
     policy_created = False
     configmap_created = False
+    miner_job_created = False
 
     try:
         if network_policy is not None:
@@ -456,6 +459,7 @@ async def _attempt_spotcheck(
                 )
                 return "infrastructure_failure"
 
+        miner_job_created = True
         create_miner_job(batch_api, miner_job)
         create_miner_service(core_api, service)
 
@@ -490,14 +494,19 @@ async def _attempt_spotcheck(
     finally:
         if checker_job_name:
             cleanup_job(batch_api, checker_job_name, cfg.namespace)
-        cleanup_miner(
-            batch_api,
-            core_api,
-            miner_job_name,
-            service_name,
-            cfg.namespace,
-            spotcheck_id=spotcheck_id,
-        )
+        miner_terminated = True
+        if miner_job_created:
+            miner_terminated = (
+                cleanup_miner(
+                    batch_api,
+                    core_api,
+                    miner_job_name,
+                    service_name,
+                    cfg.namespace,
+                    spotcheck_id=spotcheck_id,
+                )
+                is True
+            )
         if configmap_created and payload_configmap_name:
             try:
                 core_api.delete_namespaced_config_map(payload_configmap_name, cfg.namespace)
@@ -508,14 +517,42 @@ async def _attempt_spotcheck(
                     cfg.namespace,
                 )
         if policy_created and policy_name and networking_api is not None:
-            try:
-                networking_api.delete_namespaced_network_policy(policy_name, cfg.namespace)
-            except Exception:
+            if not miner_terminated:
                 logger.warning(
-                    "Failed to delete network policy %s in namespace %s",
+                    "Retaining network policy %s in namespace %s because miner job/pod "
+                    "termination was not confirmed",
                     policy_name,
                     cfg.namespace,
                 )
+            else:
+                try:
+                    networking_api.delete_namespaced_network_policy(policy_name, cfg.namespace)
+                except Exception:
+                    logger.warning(
+                        "Failed to delete network policy %s in namespace %s",
+                        policy_name,
+                        cfg.namespace,
+                    )
+
+
+def _extract_signing_seed(secret: object) -> str | None:
+    data = getattr(secret, "data", None)
+    string_data = getattr(secret, "string_data", None)
+    if data is None and string_data is None:
+        return None
+    if isinstance(data, dict) and data.get("seed") is not None:
+        raw_b64 = data["seed"]
+        if not isinstance(raw_b64, (str, bytes)):
+            return None
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True).decode("utf-8").strip()
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return None
+        return decoded or None
+    if isinstance(string_data, dict) and string_data.get("seed") is not None:
+        decoded = str(string_data["seed"]).strip()
+        return decoded or None
+    return None
 
 
 def _validate_signing_secret(core_api: k8s.CoreV1Api, cfg: SpotcheckConfig) -> bool:
@@ -536,34 +573,34 @@ def _validate_signing_secret(core_api: k8s.CoreV1Api, cfg: SpotcheckConfig) -> b
             )
             return True
         logger.error(
-            "Signing Secret %s/%s could not be read: %s",
+            "Signing Secret %s/%s could not be read (%s)",
             cfg.namespace,
             cfg.signing_secret_name,
-            exc,
+            type(exc).__name__,
         )
         return False
 
-    data = getattr(secret, "data", None)
-    string_data = getattr(secret, "string_data", None)
-    if data is None and string_data is None:
+    seed = _extract_signing_seed(secret)
+    if not seed:
         logger.error(
-            "Signing Secret %s/%s has no data (missing 'seed' key)",
+            "Signing Secret %s/%s is missing a valid non-empty base64 'seed' key",
             cfg.namespace,
             cfg.signing_secret_name,
         )
         return False
-    if isinstance(data, dict) or isinstance(string_data, dict):
-        has_seed = bool(
-            (isinstance(data, dict) and data.get("seed"))
-            or (isinstance(string_data, dict) and string_data.get("seed"))
+
+    try:
+        from bittensor_wallet import Keypair
+
+        Keypair.create_from_seed(seed)
+    except Exception as exc:
+        logger.error(
+            "Signing Secret %s/%s contains an unusable 'seed' (%s)",
+            cfg.namespace,
+            cfg.signing_secret_name,
+            type(exc).__name__,
         )
-        if not has_seed:
-            logger.error(
-                "Signing Secret %s/%s is missing non-empty 'seed' key",
-                cfg.namespace,
-                cfg.signing_secret_name,
-            )
-            return False
+        return False
     return True
 
 

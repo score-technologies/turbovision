@@ -266,5 +266,27 @@ async def run(cfg: RunnerConfig) -> None:
     sys.exit(0 if passed else 1)
 
 
+def main() -> None:
+    import os
+
+    try:
+        cfg = load_config()
+    except Exception as exc:
+        print(
+            f"Checker configuration error ({type(exc).__name__}); reporting infrastructure_failure",
+            flush=True,
+        )
+        emit(
+            {
+                "miner_hotkey": os.environ.get("MINER_HOTKEY", ""),
+                "challenge_id": os.environ.get("CHALLENGE_ID", ""),
+                "status": "FAIL",
+                "reason": "infrastructure_failure",
+            }
+        )
+        sys.exit(1)
+    asyncio.run(run(cfg))
+
+
 if __name__ == "__main__":
-    asyncio.run(run(load_config()))
+    main()
