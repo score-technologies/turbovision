@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import importlib
 import importlib.util
 import inspect
@@ -8,9 +9,9 @@ import logging
 import multiprocessing as mp
 import os
 import pwd
+import re
 import resource
 import shutil
-import socket
 import sys
 import tempfile
 from base64 import b64decode
@@ -44,10 +45,20 @@ DISALLOWED_IMPORT_ROOTS = {
     "ftplib",
     "telnetlib",
     "paramiko",
+    # Ways to run code the scan never sees: load a module by hand, from bytes,
+    # or from a zip disguised as an allowed artifact.
+    "importlib",
+    "marshal",
+    "zipimport",
+    "builtins",
+    "_socket",
+    "asyncio",
+    "ssl",
 }
 DISALLOWED_CALL_NAMES = {
     "eval",
     "exec",
+    "compile",
     "__import__",
     "open",
 }
@@ -75,6 +86,7 @@ ALLOWED_SUFFIXES = {
     ".csv",
 }
 MAX_MINER_PY_BYTES = 1024 * 1024
+MAX_REPO_PY_BYTES = 4 * 1024 * 1024
 DISALLOWED_BINARY_SUFFIXES = {
     ".so",
     ".dylib",
@@ -156,35 +168,56 @@ def _symlink_root(repo_path: Path) -> Path:
     return resolved
 
 
-def _scan_miner_ast(miner_path: Path) -> None:
-    size = miner_path.stat().st_size
+def _scan_python_file(path: Path, label: str) -> None:
+    size = path.stat().st_size
     if size > MAX_MINER_PY_BYTES:
-        raise ValueError(f"miner_py_too_large:{size}>{MAX_MINER_PY_BYTES}")
-    source = miner_path.read_text(encoding="utf-8")
+        raise ValueError(f"py_file_too_large:{label}:{size}>{MAX_MINER_PY_BYTES}")
+    source = path.read_text(encoding="utf-8")
     try:
-        tree = ast.parse(source, filename=str(miner_path))
-    except RecursionError:
+        tree = ast.parse(source, filename=str(path))
+    except (RecursionError, SyntaxError, ValueError):
         # Deeply nested source can blow the parser stack; that is a rejection,
         # not a crash of the checker.
-        raise ValueError("miner_py_unparseable") from None
+        raise ValueError(f"py_file_unparseable:{label}") from None
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".", 1)[0]
                 if root in DISALLOWED_IMPORT_ROOTS:
-                    raise ValueError(f"disallowed import '{root}' in miner.py")
+                    raise ValueError(f"disallowed import '{root}' in {label}")
         if isinstance(node, ast.ImportFrom):
             if node.module:
                 root = node.module.split(".", 1)[0]
                 if root in DISALLOWED_IMPORT_ROOTS:
-                    raise ValueError(f"disallowed import-from '{root}' in miner.py")
+                    raise ValueError(f"disallowed import-from '{root}' in {label}")
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in DISALLOWED_CALL_NAMES:
-                raise ValueError(f"disallowed call '{node.func.id}' in miner.py")
+                raise ValueError(f"disallowed call '{node.func.id}' in {label}")
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 pair = (node.func.value.id, node.func.attr)
                 if pair in DISALLOWED_ATTR_CALLS:
-                    raise ValueError(f"disallowed call '{pair[0]}.{pair[1]}' in miner.py")
+                    raise ValueError(f"disallowed call '{pair[0]}.{pair[1]}' in {label}")
+
+
+def _scan_miner_ast(miner_path: Path) -> None:
+    _scan_python_file(miner_path, "miner.py")
+
+
+def _scan_repo_python(repo_path: Path) -> None:
+    """Scan every Python file of the repo, not only miner.py.
+
+    miner.py can import any sibling module, so scanning it alone lets a repo keep
+    its real payload in a helper file that is never looked at.
+    """
+    total = 0
+    for path in sorted(repo_path.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        label = path.relative_to(repo_path).as_posix()
+        total += path.stat().st_size
+        if total > MAX_REPO_PY_BYTES:
+            raise ValueError(f"repo_python_too_large:{total}>{MAX_REPO_PY_BYTES}")
+        _scan_python_file(path, label)
 
 
 def _validate_repo_artifacts(repo_path: Path, max_repo_bytes: int) -> tuple[int, int]:
@@ -381,7 +414,106 @@ def _harden_worker_process(tmp_dir: str) -> None:
     leaked = secret_env_names()
     if leaked:
         raise RuntimeError(f"secret_env_visible:worker:{','.join(leaked)}")
+    _isolate_network()
     _drop_privileges(tmp_dir)
+
+
+_NETNS_STATE = "unknown"
+
+
+def _isolate_network() -> None:
+    """Move the worker into an empty network namespace, if the kernel lets us.
+
+    This is the real network cut: no interface but a down loopback, so nothing
+    the miner does in Python, C or through onnxruntime can reach a host. It needs
+    root with CAP_SYS_ADMIN (cap_add: SYS_ADMIN on the compliance container); it
+    must run before the privilege drop. Without it the audit hook below is the
+    only barrier. CHECKER_REQUIRE_NETNS=1 turns the fallback into a refusal.
+    """
+    global _NETNS_STATE
+    required = (os.getenv("CHECKER_REQUIRE_NETNS") or "").strip() == "1"
+    if not hasattr(os, "unshare") or not hasattr(os, "CLONE_NEWNET"):
+        _NETNS_STATE = "unavailable(platform)"
+    elif os.geteuid() != 0:
+        _NETNS_STATE = "unavailable(not_root)"
+    else:
+        try:
+            os.unshare(os.CLONE_NEWNET)
+            _NETNS_STATE = "isolated"
+            return
+        except OSError as e:
+            _NETNS_STATE = f"unavailable(errno={e.errno})"
+    if required:
+        raise RuntimeError(f"netns_required:{_NETNS_STATE}")
+
+
+NETWORK_BLOCKED = "network_disabled_in_compliance_runner"
+# Audit events are raised from C, under any Python-level wrapper: a miner that
+# re-imports _socket, resolves DNS, or reaches libc through ctypes still trips them.
+_BLOCKED_AUDIT_EVENTS = {
+    "subprocess.Popen",
+    "os.system",
+    "os.exec",
+    "os.posix_spawn",
+    "os.spawn",
+    "os.fork",
+    "os.forkpty",
+    "pty.spawn",
+    "ctypes.dlopen",
+    "ctypes.dlsym",
+    "ctypes.dlsym/handle",
+    "ctypes.call_function",
+    "webbrowser.open",
+}
+_SENSITIVE_PATH_PATTERN = re.compile(
+    r"(/\.bittensor(/|$)|/proc/[^/]+/environ$|/\.env$|/\.aws(/|$)|/rclone(/|$)"
+    r"|/var/run/secrets(/|$)|/run/secrets(/|$)|/\.ssh(/|$)|/\.chutes(/|$)"
+    r"|/\.cache/huggingface/token$|/\.netrc$|/\.kube(/|$))"
+)
+
+
+def _install_sandbox_audit_hook(repo_path: Path) -> None:
+    """Refuse network, processes, native calls and secret files for the worker's life.
+
+    Installed before miner.py is imported, so it also covers what a repo does at
+    import time; an audit hook cannot be removed once added. It is a second
+    layer: the network namespace and the privilege drop are what hold if native
+    code gets around it.
+
+    It also refuses to compile any file under the repo that the parent did not
+    scan, which is how code would arrive from a zip disguised as an artifact.
+    """
+    repo_root = os.path.realpath(repo_path)
+    scanned = frozenset(
+        os.path.realpath(p) for p in repo_path.rglob("*.py") if "__pycache__" not in p.parts
+    )
+
+    def _as_text(value) -> str | None:
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        if isinstance(value, str):
+            return value
+        if isinstance(value, os.PathLike):
+            return os.fspath(value)
+        return None
+
+    def hook(event: str, args) -> None:
+        if event.startswith("socket."):
+            raise RuntimeError(NETWORK_BLOCKED)
+        if event in _BLOCKED_AUDIT_EVENTS:
+            raise RuntimeError(f"sandbox_blocked:{event}")
+        if event == "open" and args:
+            path = _as_text(args[0])
+            if path and _SENSITIVE_PATH_PATTERN.search(os.path.realpath(path)):
+                raise PermissionError("sandbox_blocked:open")
+        if event == "compile" and len(args) > 1:
+            filename = _as_text(args[1])
+            if filename and not filename.startswith("<"):
+                full = os.path.realpath(filename)
+                if (full == repo_root or full.startswith(repo_root + os.sep)) and full not in scanned:
+                    raise RuntimeError("sandbox_blocked:unscanned_code")
+
+    sys.addaudithook(hook)
 
 
 class ChannelClosed(Exception):
@@ -435,6 +567,8 @@ def _worker_main(conn, *, memory_bytes: int, cpu_seconds: int):
                     _send_json(conn, {"ok": False, "error": "miner.py missing in HF repo"})
                     continue
 
+                # From here on the worker runs miner code, import time included.
+                _install_sandbox_audit_hook(repo_path)
                 miner = _load_miner_from_hf_repo(path_hf_repo=repo_path, filename="miner.py", classname="Miner")
                 _validate_miner_interface(miner)
 
@@ -445,6 +579,7 @@ def _worker_main(conn, *, memory_bytes: int, cpu_seconds: int):
                         "model_repo": model_repo,
                         "revision": revision,
                         "privileges": _PRIVILEGE_STATE,
+                        "netns": _NETNS_STATE,
                         "uid": os.getuid(),
                     }
                 )
@@ -463,11 +598,6 @@ def _worker_main(conn, *, memory_bytes: int, cpu_seconds: int):
                     t_decode0 = monotonic()
                     images, frame_ids = _decode_payload_frames(payload_frames)
                     decode_ms = (monotonic() - t_decode0) * 1000.0
-
-                    def _deny_socket(*args, **kwargs):
-                        raise RuntimeError("network_disabled_in_compliance_runner")
-
-                    socket.socket = _deny_socket  # type: ignore[assignment]
 
                     t_infer0 = monotonic()
                     frame_results = miner.predict_batch(
@@ -499,11 +629,6 @@ def _worker_main(conn, *, memory_bytes: int, cpu_seconds: int):
                     )
                 except Exception as e:
                     _send_json(conn, {"ok": False, "error": f"worker_infer_error:{type(e).__name__}:{e}"})
-                finally:
-                    try:
-                        importlib.reload(socket)
-                    except Exception:
-                        pass
                 continue
 
             _send_json(conn, {"ok": False, "error": f"unknown_op:{op}"})
@@ -526,6 +651,78 @@ def _worker_main(conn, *, memory_bytes: int, cpu_seconds: int):
             conn.close()
         except Exception:
             pass
+
+
+_WORKER_ERROR_CODES = {
+    "worker_infer_error",
+    "worker_fatal",
+    "worker_not_initialized",
+    "worker_infer_failed",
+    "worker_init_failed",
+    "miner.py missing in HF repo",
+}
+# Exact markers only: a pattern would let a forged message carry data in the
+# part it lets through.
+_SAFE_DETAIL_MARKERS = (
+    "output_missing_frame_id",
+    "output_boxes_invalid",
+    "output_polygons_invalid",
+    *(f"output_box_missing_{k}" for k in ("x1", "y1", "x2", "y2", "cls_id")),
+    "output_polygon_missing_cls_id",
+    "output_polygon_points_invalid",
+    "output_polygon_point_invalid",
+    "failed_to_decode_base64_frame_id",
+    "payload frame missing base64 data/url",
+    "missing_miner_class",
+    "miner_missing_predict_batch",
+    "predict_batch_signature_invalid",
+    "sandbox_blocked",
+)
+
+
+def _safe_detail_marker(detail: str) -> str | None:
+    for marker in _SAFE_DETAIL_MARKERS:
+        if detail == marker or detail.startswith((marker + "_at_", marker + "=", marker + ":")):
+            return marker
+    return None
+
+
+def _builtin_exception_name(name: str) -> str:
+    obj = getattr(builtins, name, None)
+    if isinstance(obj, type) and issubclass(obj, BaseException):
+        return name
+    return "MinerError"
+
+
+def _public_worker_error(raw: Any) -> str:
+    """Reduce an error that came out of the worker to a fixed vocabulary.
+
+    The worker runs miner code, which can raise any message or write straight to
+    the pipe, and these strings end up in public compliance reasons. Passing them
+    through would give a miner a channel to publish whatever it read inside the
+    sandbox, so only known codes, builtin exception names and our own validation
+    markers survive. The raw text stays in the local log.
+    """
+    text = str(raw or "")
+    parts = text.split(":", 2)
+    code = parts[0]
+    if code not in _WORKER_ERROR_CODES:
+        return "worker_error_redacted"
+    if len(parts) == 1:
+        return code
+    out = f"{code}:{_builtin_exception_name(parts[1])}"
+    detail = parts[2] if len(parts) > 2 else ""
+    if NETWORK_BLOCKED in text:
+        return f"{out}:{NETWORK_BLOCKED}"
+    marker = _safe_detail_marker(detail)
+    if marker:
+        if marker == "sandbox_blocked":
+            event = detail.split(":", 1)[1] if ":" in detail else ""
+            if event in _BLOCKED_AUDIT_EVENTS or event in {"open", "unscanned_code"}:
+                return f"{out}:sandbox_blocked:{event}"
+            return f"{out}:sandbox_blocked"
+        return f"{out}:{marker}"
+    return out
 
 
 class PersistentInferenceWorker:
@@ -583,7 +780,7 @@ class PersistentInferenceWorker:
         if not miner_py.exists():
             raise RuntimeError("miner.py missing in HF repo")
         _validate_repo_artifacts(repo_path, max_repo_bytes=self.max_repo_bytes)
-        _scan_miner_ast(miner_py)
+        _scan_repo_python(repo_path)
         return self._stage_repo(repo_path)
 
     def _stage_repo(self, repo_path: Path) -> Path:
@@ -594,7 +791,14 @@ class PersistentInferenceWorker:
         """
         staging = Path(tempfile.mkdtemp(prefix="sv-repo-"))
         target = staging / "repo"
-        shutil.copytree(repo_path, target, symlinks=False)
+        # Bytecode is dropped: an unchecked-hash .pyc is imported without looking
+        # at its .py, so shipping one would run code the scan never saw.
+        shutil.copytree(
+            repo_path,
+            target,
+            symlinks=False,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
         os.chmod(staging, 0o755)
         for path in [target, *target.rglob("*")]:
             os.chmod(path, 0o755 if path.is_dir() else 0o644)
@@ -644,17 +848,20 @@ class PersistentInferenceWorker:
             raise RuntimeError("worker_init_timeout")
         out = _recv_json(self._parent_conn)
         if not out.get("ok"):
+            raw = out.get("error", "worker_init_failed")
+            logger.warning("[worker] init failed model=%s raw_err=%.500s", self.model_repo, raw)
             self.close()
-            raise RuntimeError(out.get("error", "worker_init_failed"))
+            raise RuntimeError(_public_worker_error(raw))
 
         logger.info(
-            "[worker] ready model=%s revision=%s init_ms=%.1f total_start_ms=%.1f uid=%s privileges=%s",
+            "[worker] ready model=%s revision=%s init_ms=%.1f total_start_ms=%.1f uid=%s privileges=%s netns=%s",
             self.model_repo,
             self.revision,
             float(out.get("init_ms", 0.0)),
             (monotonic() - t0) * 1000.0,
             out.get("uid"),
             out.get("privileges"),
+            out.get("netns"),
         )
 
     def infer(self, *, payload_frames: list[dict[str, Any]], challenge_id: str) -> LocalRunResult:
@@ -697,8 +904,8 @@ class PersistentInferenceWorker:
 
         if not out.get("ok"):
             err = out.get("error", "worker_infer_failed")
-            logger.warning("[worker] infer failed challenge_id=%s err=%s", challenge_id, err)
-            return LocalRunResult(False, None, 0.0, str(err))
+            logger.warning("[worker] infer failed challenge_id=%s raw_err=%.500s", challenge_id, err)
+            return LocalRunResult(False, None, 0.0, _public_worker_error(err))
 
         decode_ms = float(out.get("decode_ms", 0.0))
         infer_ms = float(out.get("infer_ms", 0.0))

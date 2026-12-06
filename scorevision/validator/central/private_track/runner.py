@@ -8,12 +8,19 @@ from json import dumps, loads
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, Optional
+
 import httpx
+
 from scorevision.miner.open_source.chute_template.schemas import TVFrame, TVPredictInput
-from scorevision.utils.bittensor_helpers import get_subtensor, load_hotkey_keypair, reset_subtensor
+from scorevision.utils.bittensor_helpers import (
+    get_subtensor,
+    load_hotkey_keypair,
+    reset_subtensor,
+)
 from scorevision.utils.blacklist import BlacklistAPI, fetch_blacklisted_hotkeys
 from scorevision.utils.cloudflare_helpers import emit_shard, index_shard_keys
 from scorevision.utils.data_models import SVChallenge, SVEvaluation, SVRunOutput
+from scorevision.utils.docker_hub import is_valid_image_digest
 from scorevision.utils.manifest import Manifest
 from scorevision.utils.r2 import (
     R2Config,
@@ -22,18 +29,28 @@ from scorevision.utils.r2 import (
     central_r2_config,
     create_s3_client,
 )
-from scorevision.utils.r2_public import fetch_index_keys, filter_keys_by_tail, fetch_shard_lines
-from scorevision.utils.signing import build_validator_query_params
+from scorevision.utils.r2_public import (
+    fetch_index_keys,
+    fetch_shard_lines,
+    filter_keys_by_tail,
+)
 from scorevision.utils.settings import get_settings
+from scorevision.utils.signing import build_validator_query_params
+from scorevision.validator.central.private_track.benchmark import (
+    BenchmarkResult,
+    compute_map_at_1s,
+)
 from scorevision.validator.central.private_track.challenges import (
     Challenge,
     get_challenge_with_ground_truth,
 )
-from scorevision.validator.central.private_track.miners import ChallengeAttempt, send_challenge
-from scorevision.validator.central.private_track.registry import RegisteredMiner, get_registered_miners
-from scorevision.validator.central.private_track.benchmark import (
-    BenchmarkResult,
-    compute_map_at_1s,
+from scorevision.validator.central.private_track.miners import (
+    ChallengeAttempt,
+    send_challenge,
+)
+from scorevision.validator.central.private_track.registry import (
+    RegisteredMiner,
+    get_registered_miners,
 )
 from scorevision.validator.central.private_track.scoring import (
     PRIVATE_SCORING_VERSION,
@@ -101,6 +118,15 @@ def _ground_truth_count(challenge: Challenge) -> int:
 
 def _is_weight_eligible_result(result: dict) -> bool:
     return result.get("timed_out") is not True
+
+
+def _spotcheck_image_identity(result: dict) -> tuple[str, str, str] | None:
+    image_repo = str(result.get("image_repo") or "")
+    image_tag = str(result.get("image_tag") or "")
+    image_digest = str(result.get("image_digest") or "")
+    if not image_repo or not is_valid_image_digest(image_digest):
+        return None
+    return image_repo, image_tag, image_digest
 
 
 def _private_responses_r2_config() -> R2Config:
@@ -1217,11 +1243,15 @@ def _build_pending_spotcheck(
     miner: RegisteredMiner,
     coldkey: str,
     response_blob: dict[str, Any] | None = None,
+    image_identity: tuple[str, str, str] | None = None,
 ) -> PendingSpotcheck:
     blob = response_blob if isinstance(response_blob, dict) else {}
-    image_repo = chosen.get("image_repo") or miner.image_repo
-    image_tag = chosen.get("image_tag") or miner.image_tag
-    image_digest = chosen.get("image_digest", "")
+    if image_identity is not None:
+        image_repo, image_tag, image_digest = image_identity
+    else:
+        image_repo = chosen.get("image_repo") or miner.image_repo
+        image_tag = chosen.get("image_tag") or miner.image_tag
+        image_digest = chosen.get("image_digest", "")
     scoring_version = chosen.get("scoring_version", 0)
 
     groundtruth_type = str(
@@ -1304,16 +1334,18 @@ async def spotcheck_loop() -> None:
                 continue
 
             eligible = [
-                r
+                (r, image_identity)
                 for r in results
-                if r.get("miner_hotkey") in registered_hotkeys and _is_weight_eligible_result(r)
+                if r.get("miner_hotkey") in registered_hotkeys
+                and _is_weight_eligible_result(r)
+                and (image_identity := _spotcheck_image_identity(r)) is not None
             ]
             if not eligible:
                 logger.info("No eligible miners with recent results for spot check")
                 await asyncio.sleep(settings.PRIVATE_SPOTCHECK_INTERVAL_S)
                 continue
 
-            chosen = random.choice(eligible)
+            chosen, image_identity = random.choice(eligible)
             miner = registered_hotkeys[chosen["miner_hotkey"]]
             coldkey = metagraph.coldkeys[miner.uid]
 
@@ -1323,6 +1355,7 @@ async def spotcheck_loop() -> None:
                 miner,
                 coldkey,
                 response_blob=response_blob,
+                image_identity=image_identity,
             )
 
             await _push_pending_spotcheck(spotcheck, keypair)

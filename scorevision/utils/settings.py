@@ -167,6 +167,7 @@ class Settings(BaseModel):
     PRIVATE_CHALLENGE_INTERVAL_S: int
     PRIVATE_SPOTCHECK_INTERVAL_S: int
     PRIVATE_MINER_TIMEOUT_S: float
+    PRIVATE_CLIP_WARMUP_TIMEOUT_S: float
     PRIVATE_GT_API_URL: str
     PRIVATE_R2_RESULTS_PREFIX: str
     PRIVATE_R2_PUBLIC_INDEX_URL: str
@@ -433,6 +434,9 @@ def get_settings() -> Settings:
         PRIVATE_CHALLENGE_INTERVAL_S=int(getenv("PRIVATE_CHALLENGE_INTERVAL_S", 1800)),
         PRIVATE_SPOTCHECK_INTERVAL_S=int(getenv("PRIVATE_SPOTCHECK_INTERVAL_S", 1800)),
         PRIVATE_MINER_TIMEOUT_S=float(getenv("PRIVATE_MINER_TIMEOUT_S", 30.0)),
+        # Validator downloads the clip before sending it to miners: warms the CDN cache and
+        # skips clips the origin cannot serve in full within this budget. 0 disables.
+        PRIVATE_CLIP_WARMUP_TIMEOUT_S=float(getenv("PRIVATE_CLIP_WARMUP_TIMEOUT_S", 20.0)),
         PRIVATE_GT_API_URL=getenv("PRIVATE_GT_API_URL", ""),
         PRIVATE_R2_RESULTS_PREFIX=getenv("PRIVATE_R2_RESULTS_PREFIX", "privatevision_results"),
         PRIVATE_R2_PUBLIC_INDEX_URL=getenv("PRIVATE_R2_PUBLIC_INDEX_URL", ""),

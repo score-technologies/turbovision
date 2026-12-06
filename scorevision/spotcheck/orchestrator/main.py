@@ -200,8 +200,14 @@ async def _run_single_spotcheck(
     image_size_gb = await fetch_image_size_gb(
         target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token
     )
-    if image_size_gb is not None:
-        logger.info("Image %s size: %.2f GB", image_ref, image_size_gb)
+    if image_size_gb is None:
+        logger.warning(
+            "Infrastructure failure (image size unavailable), keeping spotcheck queued for %s",
+            hotkey_short,
+        )
+        return
+
+    logger.info("Image %s size: %.2f GB", image_ref, image_size_gb)
     if exceeds_size_limit(image_size_gb, cfg.max_image_size_gb):
         logger.warning(
             "REJECTED %s — image %.2f GB exceeds limit %.0f GB",
