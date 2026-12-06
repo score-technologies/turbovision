@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
@@ -23,6 +25,15 @@ class _NotFoundError(Exception):
         }
 
 
+class _PreconditionFailedError(Exception):
+    def __init__(self, code: str = "PreconditionFailed"):
+        super().__init__(code)
+        self.response = {
+            "Error": {"Code": code},
+            "ResponseMetadata": {"HTTPStatusCode": 412},
+        }
+
+
 class _FakeBody:
     def __init__(self, data: bytes):
         self._data = data
@@ -38,19 +49,43 @@ class _FakeBody:
 class _FakeR2Client:
     def __init__(self, initial_objects: dict[str, bytes] | None = None):
         self.objects: dict[str, bytes] = dict(initial_objects or {})
+        self.etags: dict[str, str] = {
+            k: self._etag(v) for k, v in self.objects.items()
+        }
         self.put_calls: list[tuple[str, str, str]] = []
         self.bodies: list[_FakeBody] = []
+        self.conflict_count = 0
+
+    @staticmethod
+    def _etag(data: bytes) -> str:
+        return f'"{hashlib.md5(data).hexdigest()}"'
 
     async def get_object(self, *, Bucket: str, Key: str):
         if Key not in self.objects:
             raise _NotFoundError()
         body = _FakeBody(self.objects[Key])
         self.bodies.append(body)
-        return {"Body": body}
+        return {"Body": body, "ETag": self.etags[Key]}
 
-    async def put_object(self, *, Bucket: str, Key: str, Body: str | bytes, ContentType: str = ""):
+    async def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: str | bytes,
+        ContentType: str = "",
+        IfMatch: str | None = None,
+        IfNoneMatch: str | None = None,
+    ):
+        if IfNoneMatch == "*" and Key in self.objects:
+            self.conflict_count += 1
+            raise _PreconditionFailedError()
+        if IfMatch is not None and self.etags.get(Key) != IfMatch:
+            self.conflict_count += 1
+            raise _PreconditionFailedError()
         raw = Body.encode("utf-8") if isinstance(Body, str) else Body
         self.objects[Key] = raw
+        self.etags[Key] = self._etag(raw)
         self.put_calls.append((Bucket, Key, ContentType))
 
 
@@ -114,12 +149,20 @@ def test_load_config_reads_audit_r2_env_and_hides_secret_from_repr(monkeypatch):
     for var in (
         "SPOTCHECK_AUDIT_R2_BUCKET",
         "AUDIT_R2_BUCKET",
+        "SCOREVISION_BUCKET",
+        "R2_BUCKET",
         "SPOTCHECK_AUDIT_R2_ACCOUNT_ID",
         "AUDIT_R2_ACCOUNT_ID",
+        "CENTRAL_R2_ACCOUNT_ID",
+        "R2_ACCOUNT_ID",
         "SPOTCHECK_AUDIT_R2_WRITE_ACCESS_KEY_ID",
         "AUDIT_R2_WRITE_ACCESS_KEY_ID",
+        "CENTRAL_R2_WRITE_ACCESS_KEY_ID",
+        "R2_WRITE_ACCESS_KEY_ID",
         "SPOTCHECK_AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
         "AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
+        "CENTRAL_R2_WRITE_SECRET_ACCESS_KEY",
+        "R2_WRITE_SECRET_ACCESS_KEY",
         "SPOTCHECK_AUDIT_R2_PREFIX",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -669,3 +712,232 @@ async def test_r2_outage_does_not_block_blacklisting_or_dequeue(monkeypatch):
 
     report.assert_awaited_once()
     remove.assert_awaited_once()
+
+
+def test_load_config_falls_back_to_repo_r2_and_central_env_vars(monkeypatch):
+    for var in (
+        "SPOTCHECK_AUDIT_R2_BUCKET",
+        "AUDIT_R2_BUCKET",
+        "SCOREVISION_BUCKET",
+        "R2_BUCKET",
+        "SPOTCHECK_AUDIT_R2_ACCOUNT_ID",
+        "AUDIT_R2_ACCOUNT_ID",
+        "CENTRAL_R2_ACCOUNT_ID",
+        "R2_ACCOUNT_ID",
+        "SPOTCHECK_AUDIT_R2_WRITE_ACCESS_KEY_ID",
+        "AUDIT_R2_WRITE_ACCESS_KEY_ID",
+        "CENTRAL_R2_WRITE_ACCESS_KEY_ID",
+        "R2_WRITE_ACCESS_KEY_ID",
+        "SPOTCHECK_AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
+        "AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
+        "CENTRAL_R2_WRITE_SECRET_ACCESS_KEY",
+        "R2_WRITE_SECRET_ACCESS_KEY",
+        "SPOTCHECK_AUDIT_R2_PREFIX",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    for key, value in {
+        "RUNNER_IMAGE": "runner:latest",
+        "SPOTCHECK_API_URL": "https://spotcheck.example",
+        "GT_API_URL": "https://gt.example",
+        "BLACKLIST_API_URL": "https://blacklist.example",
+        "SPOTCHECK_AUTH_TOKEN": "auth",
+        "R2_BUCKET": "prod-r2-bucket",
+        "R2_ACCOUNT_ID": "prod-acct",
+        "R2_WRITE_ACCESS_KEY_ID": "prod-ak",
+        "R2_WRITE_SECRET_ACCESS_KEY": "prod-sk",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    cfg = load_config()
+    assert cfg.audit_r2_bucket == "prod-r2-bucket"
+    assert cfg.audit_r2_account_id == "prod-acct"
+    assert cfg.audit_r2_access_key_id == "prod-ak"
+    assert cfg.audit_r2_secret_access_key == "prod-sk"
+    assert audit_client.is_audit_r2_configured(cfg) is True
+
+    monkeypatch.setenv("SCOREVISION_BUCKET", "central-bucket")
+    monkeypatch.setenv("CENTRAL_R2_ACCOUNT_ID", "central-acct")
+    cfg_central = load_config()
+    assert cfg_central.audit_r2_bucket == "central-bucket"
+    assert cfg_central.audit_r2_account_id == "central-acct"
+
+
+@pytest.mark.asyncio
+async def test_overlapping_cronjob_index_updates_preserve_all_keys():
+    fake = _FakeR2Client()
+    barrier_hits = 0
+    both_read = asyncio.Event()
+    orig_get = fake.get_object
+
+    async def _synchronized_get(*, Bucket: str, Key: str):
+        nonlocal barrier_hits
+        barrier_hits += 1
+        try:
+            return await orig_get(Bucket=Bucket, Key=Key)
+        finally:
+            if barrier_hits <= 2:
+                if barrier_hits == 2:
+                    both_read.set()
+                await both_read.wait()
+
+    fake.get_object = _synchronized_get  # type: ignore[method-assign]
+    cfg = _cfg()
+
+    # Race 1: two overlapping CronJobs create index.json at the same time (If-None-Match: *)
+    k1, k2 = await asyncio.gather(
+        audit_client.publish_spotcheck_audit(
+            cfg,
+            _target(challenge_id="race-init-1"),
+            status="PASS",
+            passed=True,
+            reason="score_match",
+            blacklisted=False,
+            queued_for_retry=False,
+            attempts=1,
+            client_factory=_make_client_factory(fake),
+        ),
+        audit_client.publish_spotcheck_audit(
+            cfg,
+            _target(challenge_id="race-init-2"),
+            status="PASS",
+            passed=True,
+            reason="score_match",
+            blacklisted=False,
+            queued_for_retry=False,
+            attempts=1,
+            client_factory=_make_client_factory(fake),
+        ),
+    )
+
+    assert k1 is not None and k2 is not None
+    assert fake.conflict_count >= 1
+
+    # Race 2: two overlapping CronJobs read the same existing ETag and update concurrently (If-Match)
+    barrier_hits = 0
+    both_read = asyncio.Event()
+    k3, k4 = await asyncio.gather(
+        audit_client.publish_spotcheck_audit(
+            cfg,
+            _target(challenge_id="race-update-3"),
+            status="FAIL",
+            passed=False,
+            reason="spotcheck_score_mismatch",
+            blacklisted=True,
+            queued_for_retry=False,
+            attempts=1,
+            client_factory=_make_client_factory(fake),
+        ),
+        audit_client.publish_spotcheck_audit(
+            cfg,
+            _target(challenge_id="race-update-4"),
+            status="FAIL",
+            passed=False,
+            reason="spotcheck_timeout",
+            blacklisted=True,
+            queued_for_retry=False,
+            attempts=1,
+            client_factory=_make_client_factory(fake),
+        ),
+    )
+
+    assert k3 is not None and k4 is not None
+    assert fake.conflict_count >= 2
+    index_key = f"{DEFAULT_AUDIT_R2_PREFIX}/index.json"
+    index = json.loads(fake.objects[index_key].decode("utf-8"))
+    assert index == sorted([k1, k2, k3, k4])
+
+
+@pytest.mark.asyncio
+async def test_failed_dequeue_marks_queued_for_retry_true(monkeypatch):
+    fake = _FakeR2Client()
+    monkeypatch.setattr(
+        audit_client, "_create_r2_client", _make_client_factory(fake)
+    )
+    monkeypatch.setattr(
+        orchestrator, "check_image_accessible", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        orchestrator, "fetch_image_size_gb", AsyncMock(return_value=9.5)
+    )
+    monkeypatch.setattr(
+        orchestrator, "fetch_ground_truth", AsyncMock(return_value={"frames": []})
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "_attempt_spotcheck",
+        AsyncMock(
+            return_value=orchestrator.SpotcheckAttemptResult(
+                reason=None,
+                checker_result={"status": "PASS", "reason": "score_match"},
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        orchestrator, "remove_completed_spotcheck", AsyncMock(return_value=False)
+    )
+
+    await orchestrator._run_single_spotcheck(
+        _cfg(),
+        batch_api=object(),
+        core_api=object(),
+        target=_target(challenge_id="dequeue-fail-pass"),
+    )
+
+    # Also verify on a FAIL path when remove_completed_spotcheck fails
+    monkeypatch.setattr(
+        orchestrator, "report_failed_spotcheck", AsyncMock(return_value=True)
+    )
+    await orchestrator._run_single_spotcheck(
+        _cfg(),
+        batch_api=object(),
+        core_api=object(),
+        target=_target(challenge_id="dequeue-fail-digest", image_digest=""),
+    )
+
+    index = json.loads(
+        fake.objects[f"{DEFAULT_AUDIT_R2_PREFIX}/index.json"].decode("utf-8")
+    )
+    by_challenge = {
+        json.loads(fake.objects[k].decode("utf-8"))[0]["payload"]["challenge_id"]: json.loads(
+            fake.objects[k].decode("utf-8")
+        )[0]["payload"]["result"]
+        for k in index
+    }
+    assert by_challenge["dequeue-fail-pass"]["passed"] is True
+    assert by_challenge["dequeue-fail-pass"]["queued_for_retry"] is True
+    assert by_challenge["dequeue-fail-digest"]["passed"] is False
+    assert by_challenge["dequeue-fail-digest"]["blacklisted"] is True
+    assert by_challenge["dequeue-fail-digest"]["queued_for_retry"] is True
+
+
+@pytest.mark.asyncio
+async def test_real_aiobotocore_signs_conditional_if_match_header():
+    seen: dict[str, bytes] = {}
+    async with audit_client._create_r2_client(_cfg()) as client:
+        def _capture(request, **_kwargs):
+            seen["if_match"] = request.headers.get("If-Match", b"")
+            seen["auth"] = request.headers.get("Authorization", b"")
+            raise RuntimeError("stop-before-network")
+
+        client.meta.events.register(
+            "before-send.s3.PutObject", _capture, unique_id="test-capture"
+        )
+        try:
+            with pytest.raises(RuntimeError, match="stop-before-network"):
+                await audit_client._put_conditional_object(
+                    client,
+                    bucket="scorevision-public",
+                    key="manako/audit_private_container_spotcheck/index.json",
+                    body="[]",
+                    content_type="application/json",
+                    timeout_s=5.0,
+                    if_match='"etag-abc"',
+                )
+        finally:
+            client.meta.events.unregister(
+                "before-send.s3.PutObject", unique_id="test-capture"
+            )
+
+    assert seen["if_match"] == b'"etag-abc"'
+    assert b"if-match" in seen["auth"].lower()

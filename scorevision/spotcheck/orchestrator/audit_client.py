@@ -3,10 +3,12 @@ import inspect
 import json
 import logging
 import math
+import random
 import re
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
 from scorevision.spotcheck.orchestrator.config import (
@@ -19,6 +21,8 @@ logger = logging.getLogger(__name__)
 AUDIT_RECORD_TYPE = "audit_private_container_spotcheck"
 AUDIT_SCHEMA_VERSION = "1"
 DEFAULT_AUDIT_UPLOAD_TIMEOUT_S = 15.0
+MAX_INDEX_UPDATE_ATTEMPTS = 5
+_INDEX_CONFLICT_BACKOFF_S = 0.05
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _VALID_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9-]+$")
@@ -88,6 +92,21 @@ def _is_not_found_error(exc: Exception) -> bool:
         if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") == 404:
             return True
     return "NoSuchKey" in str(exc) or "Not Found" in str(exc)
+
+
+def _is_precondition_failed_error(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        error = response.get("Error")
+        if isinstance(error, dict):
+            code = str(error.get("Code") or "").strip()
+            if code in {"412", "409", "PreconditionFailed", "ConditionalRequestConflict"}:
+                return True
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") in {409, 412}:
+            return True
+    msg = str(exc)
+    return "PreconditionFailed" in msg or "ConditionalRequestConflict" in msg
 
 
 def build_spotcheck_audit_key(
@@ -194,6 +213,67 @@ async def _read_body_bytes(response: dict[str, Any], *, timeout_s: float) -> byt
                 await close_result
 
 
+@contextmanager
+def _conditional_put_headers(
+    client: Any,
+    *,
+    if_match: str | None = None,
+    if_none_match: str | None = None,
+):
+    events = getattr(getattr(client, "meta", None), "events", None)
+    if events is None or (not if_match and not if_none_match):
+        yield False
+        return
+
+    def _inject(request, **_kwargs):
+        if if_match:
+            request.headers["If-Match"] = if_match
+        if if_none_match:
+            request.headers["If-None-Match"] = if_none_match
+
+    unique_id = f"spotcheck-audit-cond-{uuid.uuid4().hex}"
+    events.register("before-sign.s3.PutObject", _inject, unique_id=unique_id)
+    try:
+        yield True
+    finally:
+        events.unregister("before-sign.s3.PutObject", unique_id=unique_id)
+
+
+async def _put_conditional_object(
+    client: Any,
+    *,
+    bucket: str,
+    key: str,
+    body: str,
+    content_type: str,
+    timeout_s: float,
+    if_match: str | None = None,
+    if_none_match: str | None = None,
+) -> None:
+    kwargs: dict[str, Any] = {
+        "Bucket": bucket,
+        "Key": key,
+        "Body": body,
+        "ContentType": content_type,
+    }
+    with _conditional_put_headers(
+        client,
+        if_match=if_match,
+        if_none_match=if_none_match,
+    ) as injected_via_events:
+        if not injected_via_events:
+            sig = inspect.signature(client.put_object)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            if if_match and (accepts_var_kw or "IfMatch" in sig.parameters):
+                kwargs["IfMatch"] = if_match
+            if if_none_match and (accepts_var_kw or "IfNoneMatch" in sig.parameters):
+                kwargs["IfNoneMatch"] = if_none_match
+        await asyncio.wait_for(client.put_object(**kwargs), timeout=timeout_s)
+
+
 async def _append_index_key(
     client: Any,
     *,
@@ -201,52 +281,75 @@ async def _append_index_key(
     index_key: str,
     new_key: str,
     timeout_s: float,
+    max_attempts: int = MAX_INDEX_UPDATE_ATTEMPTS,
 ) -> bool:
-    response: dict[str, Any] | None = None
-    try:
-        response = await asyncio.wait_for(
-            client.get_object(Bucket=bucket, Key=index_key),
-            timeout=timeout_s,
-        )
-    except Exception as exc:
-        if not _is_not_found_error(exc):
-            raise
-
-    if response is None:
-        items: set[str] = set()
-    else:
-        raw = await _read_body_bytes(response, timeout_s=timeout_s)
+    for attempt in range(1, max(1, max_attempts) + 1):
+        response: dict[str, Any] | None = None
         try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            logger.warning(
-                "Existing audit index %s is invalid JSON; skipping index update to avoid data loss",
-                index_key,
+            response = await asyncio.wait_for(
+                client.get_object(Bucket=bucket, Key=index_key),
+                timeout=timeout_s,
             )
-            return False
-        if not isinstance(parsed, list):
-            logger.warning(
-                "Existing audit index %s is not a JSON list; skipping index update to avoid data loss",
-                index_key,
+        except Exception as exc:
+            if not _is_not_found_error(exc):
+                raise
+
+        etag: str | None = None
+        if response is None:
+            items: set[str] = set()
+        else:
+            raw_etag = response.get("ETag")
+            etag = str(raw_etag).strip() if raw_etag else None
+            raw = await _read_body_bytes(response, timeout_s=timeout_s)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                logger.warning(
+                    "Existing audit index %s is invalid JSON; skipping index update to avoid data loss",
+                    index_key,
+                )
+                return False
+            if not isinstance(parsed, list):
+                logger.warning(
+                    "Existing audit index %s is not a JSON list; skipping index update to avoid data loss",
+                    index_key,
+                )
+                return False
+            items = {
+                entry for entry in parsed if isinstance(entry, str) and entry.strip()
+            }
+
+        if new_key in items:
+            return True
+
+        items.add(new_key)
+        payload = json.dumps(sorted(items), separators=(",", ":"), allow_nan=False)
+        try:
+            await _put_conditional_object(
+                client,
+                bucket=bucket,
+                key=index_key,
+                body=payload,
+                content_type="application/json",
+                timeout_s=timeout_s,
+                if_match=etag if response is not None else None,
+                if_none_match="*" if response is None else None,
             )
-            return False
-        items = {entry for entry in parsed if isinstance(entry, str) and entry.strip()}
-
-    if new_key in items:
-        return True
-
-    items.add(new_key)
-    payload = json.dumps(sorted(items), separators=(",", ":"), allow_nan=False)
-    await asyncio.wait_for(
-        client.put_object(
-            Bucket=bucket,
-            Key=index_key,
-            Body=payload,
-            ContentType="application/json",
-        ),
-        timeout=timeout_s,
-    )
-    return True
+            return True
+        except Exception as exc:
+            if not _is_precondition_failed_error(exc):
+                raise
+            if attempt >= max_attempts:
+                logger.warning(
+                    "Audit index %s had concurrent write conflicts after %d attempts; giving up",
+                    index_key,
+                    attempt,
+                )
+                return False
+            await asyncio.sleep(
+                _INDEX_CONFLICT_BACKOFF_S * attempt + random.uniform(0.0, 0.05)
+            )
+    return False
 
 
 async def publish_spotcheck_audit(

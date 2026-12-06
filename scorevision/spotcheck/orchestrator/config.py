@@ -69,17 +69,29 @@ def load_config() -> SpotcheckConfig:
         max_spotchecks_per_run=int(os.environ.get("MAX_SPOTCHECKS_PER_RUN", "20")),
         auth_token=os.environ["SPOTCHECK_AUTH_TOKEN"],
         test_mode=os.environ.get("TEST_MODE", "").lower() in ("1", "true", "yes"),
-        audit_r2_bucket=_first_env("SPOTCHECK_AUDIT_R2_BUCKET", "AUDIT_R2_BUCKET"),
+        audit_r2_bucket=_first_env(
+            "SPOTCHECK_AUDIT_R2_BUCKET",
+            "AUDIT_R2_BUCKET",
+            "SCOREVISION_BUCKET",
+            "R2_BUCKET",
+        ),
         audit_r2_account_id=_first_env(
-            "SPOTCHECK_AUDIT_R2_ACCOUNT_ID", "AUDIT_R2_ACCOUNT_ID"
+            "SPOTCHECK_AUDIT_R2_ACCOUNT_ID",
+            "AUDIT_R2_ACCOUNT_ID",
+            "CENTRAL_R2_ACCOUNT_ID",
+            "R2_ACCOUNT_ID",
         ),
         audit_r2_access_key_id=_first_env(
             "SPOTCHECK_AUDIT_R2_WRITE_ACCESS_KEY_ID",
             "AUDIT_R2_WRITE_ACCESS_KEY_ID",
+            "CENTRAL_R2_WRITE_ACCESS_KEY_ID",
+            "R2_WRITE_ACCESS_KEY_ID",
         ),
         audit_r2_secret_access_key=_first_env(
             "SPOTCHECK_AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
             "AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
+            "CENTRAL_R2_WRITE_SECRET_ACCESS_KEY",
+            "R2_WRITE_SECRET_ACCESS_KEY",
         ),
         audit_r2_prefix=audit_prefix,
     )

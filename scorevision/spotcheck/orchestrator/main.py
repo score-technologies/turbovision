@@ -165,6 +165,7 @@ async def _run_single_spotcheck(
     if not is_valid_image_digest(image_ref):
         logger.warning("FAILED %s — missing or invalid image digest", hotkey_short)
         blacklisted = False
+        dequeued = False
         if not cfg.test_mode:
             blacklisted = bool(
                 await report_failed_spotcheck(
@@ -174,10 +175,12 @@ async def _run_single_spotcheck(
                     cfg.auth_token,
                 )
             )
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url,
-                challenge_id,
-                cfg.auth_token,
+            dequeued = bool(
+                await remove_completed_spotcheck(
+                    cfg.spotcheck_api_url,
+                    challenge_id,
+                    cfg.auth_token,
+                )
             )
         else:
             logger.info(
@@ -191,7 +194,7 @@ async def _run_single_spotcheck(
             passed=False,
             reason="invalid_image_digest",
             blacklisted=blacklisted,
-            queued_for_retry=False,
+            queued_for_retry=not dequeued,
             attempts=0,
         )
         return
@@ -205,6 +208,7 @@ async def _run_single_spotcheck(
             hotkey_short,
         )
         blacklisted = False
+        dequeued = False
         if not cfg.test_mode:
             blacklisted = bool(
                 await report_failed_spotcheck(
@@ -214,8 +218,10 @@ async def _run_single_spotcheck(
                     cfg.auth_token,
                 )
             )
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            dequeued = bool(
+                await remove_completed_spotcheck(
+                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                )
             )
         else:
             logger.info(
@@ -228,7 +234,7 @@ async def _run_single_spotcheck(
             passed=False,
             reason="image_unavailable",
             blacklisted=blacklisted,
-            queued_for_retry=False,
+            queued_for_retry=not dequeued,
             attempts=0,
         )
         return
@@ -262,6 +268,7 @@ async def _run_single_spotcheck(
             cfg.max_image_size_gb,
         )
         blacklisted = False
+        dequeued = False
         if not cfg.test_mode:
             blacklisted = bool(
                 await report_failed_spotcheck(
@@ -271,8 +278,10 @@ async def _run_single_spotcheck(
                     cfg.auth_token,
                 )
             )
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            dequeued = bool(
+                await remove_completed_spotcheck(
+                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                )
             )
         else:
             logger.info(
@@ -285,7 +294,7 @@ async def _run_single_spotcheck(
             passed=False,
             reason="image_too_large",
             blacklisted=blacklisted,
-            queued_for_retry=False,
+            queued_for_retry=not dequeued,
             attempts=0,
             image_size_gb=image_size_gb,
         )
@@ -328,9 +337,12 @@ async def _run_single_spotcheck(
 
         if reason is None:
             logger.info("PASSED: %s", hotkey_short)
+            dequeued = False
             if not cfg.test_mode:
-                await remove_completed_spotcheck(
-                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                dequeued = bool(
+                    await remove_completed_spotcheck(
+                        cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                    )
                 )
             else:
                 logger.info("Test mode — skipping removal for %s", hotkey_short)
@@ -346,7 +358,7 @@ async def _run_single_spotcheck(
                 passed=True,
                 reason=pass_reason,
                 blacklisted=False,
-                queued_for_retry=False,
+                queued_for_retry=not dequeued,
                 attempts=attempt + 1,
                 image_size_gb=image_size_gb,
                 checker_result=checker_result,
@@ -360,6 +372,7 @@ async def _run_single_spotcheck(
         if reason == "image_pull_failed":
             logger.warning("FAILED: %s — image no longer available", hotkey_short)
             blacklisted = False
+            dequeued = False
             if not cfg.test_mode:
                 blacklisted = bool(
                     await report_failed_spotcheck(
@@ -369,8 +382,10 @@ async def _run_single_spotcheck(
                         cfg.auth_token,
                     )
                 )
-                await remove_completed_spotcheck(
-                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                dequeued = bool(
+                    await remove_completed_spotcheck(
+                        cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                    )
                 )
             else:
                 logger.info(
@@ -384,7 +399,7 @@ async def _run_single_spotcheck(
                 passed=False,
                 reason="image_unavailable",
                 blacklisted=blacklisted,
-                queued_for_retry=False,
+                queued_for_retry=not dequeued,
                 attempts=attempt + 1,
                 image_size_gb=image_size_gb,
                 checker_result=checker_result,
@@ -436,9 +451,12 @@ async def _run_single_spotcheck(
                     "Test mode — skipping blacklist report for %s", hotkey_short
                 )
 
+        dequeued = False
         if not cfg.test_mode:
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            dequeued = bool(
+                await remove_completed_spotcheck(
+                    cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+                )
             )
         else:
             logger.info("Test mode — skipping removal for %s", hotkey_short)
@@ -449,7 +467,7 @@ async def _run_single_spotcheck(
             passed=False,
             reason=reason,
             blacklisted=blacklisted,
-            queued_for_retry=False,
+            queued_for_retry=not dequeued,
             attempts=attempt + 1,
             image_size_gb=image_size_gb,
             checker_result=checker_result,
