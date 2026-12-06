@@ -304,26 +304,81 @@ async def test_fetch_image_size_raises_invalid_manifest_on_cycle(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fetch_image_size_raises_invalid_manifest_on_too_many_descriptors(
-    monkeypatch,
-):
-    manifest = {
+async def test_fetch_image_size_accepts_large_valid_multiarch_index(monkeypatch):
+    attestations = [
+        {
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": f"sha256:{i:064x}",
+            "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+            "platform": {"os": "unknown", "architecture": "unknown"},
+        }
+        for i in range(70)
+    ]
+    root = {
         "mediaType": "application/vnd.oci.image.index.v1+json",
         "manifests": [
+            *attestations,
             {
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                "digest": VALID_DIGEST,
+                "digest": OTHER_DIGEST,
                 "platform": {"os": "linux", "architecture": "amd64"},
-            }
-            for _ in range(docker_hub.MAX_INDEX_DESCRIPTORS + 1)
+            },
         ],
     }
+    leaf = {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"size": 256},
+        "layers": [{"size": 2 * docker_hub.BYTES_PER_GB}],
+    }
+
+    async def fake_fetch(_repo, ref, _tok):
+        return root if ref == VALID_DIGEST else leaf
+
     monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+    monkeypatch.setattr(docker_hub, "_fetch_manifest_json", fake_fetch)
+
+    size_gb = await docker_hub.fetch_image_size_gb("ghcr.io/honest/miner", VALID_DIGEST)
+    assert size_gb is not None
+    assert size_gb == pytest.approx(2.0, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_treats_html_proxy_200_as_transient_not_ban(monkeypatch):
+    orig_client = httpx.AsyncClient
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<html>upstream gateway error</html>",
+        )
+    )
     monkeypatch.setattr(
-        docker_hub, "_fetch_manifest_json", AsyncMock(return_value=manifest)
+        httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport)
+    )
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+
+    assert (
+        await docker_hub.fetch_image_size_gb("ghcr.io/honest/miner", VALID_DIGEST) is None
     )
 
-    with pytest.raises(docker_hub.InvalidManifestError, match="descriptors"):
+
+@pytest.mark.asyncio
+async def test_fetch_image_size_rejects_oversized_manifest_body(monkeypatch):
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(docker_hub, "MAX_MANIFEST_BYTES", 64)
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            headers={"Content-Type": "application/vnd.oci.image.manifest.v1+json"},
+            content=b"{" + b" " * 128 + b"}",
+        )
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda *a, **kw: orig_client(transport=transport)
+    )
+    monkeypatch.setattr(docker_hub, "_get_auth_token", AsyncMock(return_value="tok"))
+
+    with pytest.raises(docker_hub.InvalidManifestError, match="exceeded"):
         await docker_hub.fetch_image_size_gb("ghcr.io/evil/miner", VALID_DIGEST)
 
 

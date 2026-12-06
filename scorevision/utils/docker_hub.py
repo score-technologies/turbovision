@@ -10,11 +10,12 @@ GHCR_REGISTRY_URL = "https://ghcr.io/v2"
 BYTES_PER_GB = 1024**3
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MAX_MANIFEST_DEPTH = 3
-MAX_INDEX_DESCRIPTORS = 64
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 
 
 class InvalidManifestError(ValueError):
     """Raised when a miner-controlled OCI/Docker manifest is structurally invalid."""
+
 
 INDEX_MEDIA_TYPES = frozenset(
     {
@@ -139,11 +140,25 @@ async def _fetch_manifest_json(
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.get(url, headers=headers)
         resp.raise_for_status()
+        if len(resp.content) > MAX_MANIFEST_BYTES:
+            raise InvalidManifestError(
+                f"registry manifest exceeded {MAX_MANIFEST_BYTES} bytes"
+            )
+        content_type = (resp.headers.get("content-type") or "").lower()
         try:
             payload = resp.json()
         except ValueError as exc:
-            raise InvalidManifestError(
-                "registry manifest response is not valid JSON"
+            if (
+                not content_type
+                or "json" in content_type
+                or "docker" in content_type
+                or "oci" in content_type
+            ):
+                raise InvalidManifestError(
+                    "registry manifest response is not valid JSON"
+                ) from exc
+            raise ValueError(
+                f"unexpected non-JSON registry response ({content_type})"
             ) from exc
     if not isinstance(payload, dict):
         raise InvalidManifestError("registry manifest response must be a JSON object")
@@ -185,11 +200,6 @@ async def _get_manifest_size(
         manifests = manifest.get("manifests")
         if not isinstance(manifests, list) or not manifests:
             raise InvalidManifestError("manifest index contains no descriptors")
-        if len(manifests) > MAX_INDEX_DESCRIPTORS:
-            raise InvalidManifestError(
-                f"manifest index has {len(manifests)} descriptors "
-                f"(max {MAX_INDEX_DESCRIPTORS})"
-            )
         child_digest = _find_amd64_digest(manifest)
         if not child_digest:
             raise InvalidManifestError(
