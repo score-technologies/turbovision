@@ -626,6 +626,8 @@ HARDCODED_BLACKLIST_HOTKEYS: set[str] = {
     "5FRAiTgML86bCo45CEq4yhMDEHjGuREaXuGsTD8uyfA2bhbu",
     "5DEzjRrP9AddsAppdgndvJSQew5uuXxRtNeSzXsmMDdgMfDt",
     "5Ci62egd4LGG6jDu7zLXb9Vs8EL23rzhMVibqVMbCHoYjnLw",
+    "5FHmgCpDWuMxFwd6UexCmEspVzGSfyokykptJNt7bDdyyxu8",
+    "5CPNZFDCt4ajx55pxPLVcKWzVX6HeqXMRRvX3CKq7LUKNHRS",
 }
 
 def _inactive_miners_for_element(
