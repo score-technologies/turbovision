@@ -1,5 +1,7 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+DEFAULT_AUDIT_R2_PREFIX = "manako/audit_private_container_spotcheck"
 
 
 @dataclass(frozen=True)
@@ -25,9 +27,26 @@ class SpotcheckConfig:
     max_spotchecks_per_run: int
     auth_token: str
     test_mode: bool
+    audit_r2_bucket: str = ""
+    audit_r2_account_id: str = ""
+    audit_r2_access_key_id: str = ""
+    audit_r2_secret_access_key: str = field(default="", repr=False)
+    audit_r2_prefix: str = DEFAULT_AUDIT_R2_PREFIX
+
+
+def _first_env(*names: str) -> str:
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 
 
 def load_config() -> SpotcheckConfig:
+    audit_prefix = (
+        _first_env("SPOTCHECK_AUDIT_R2_PREFIX").strip("/").strip()
+        or DEFAULT_AUDIT_R2_PREFIX
+    )
     return SpotcheckConfig(
         namespace=os.environ.get("SPOTCHECK_NAMESPACE", "spotcheck"),
         runner_image=os.environ["RUNNER_IMAGE"],
@@ -50,4 +69,29 @@ def load_config() -> SpotcheckConfig:
         max_spotchecks_per_run=int(os.environ.get("MAX_SPOTCHECKS_PER_RUN", "20")),
         auth_token=os.environ["SPOTCHECK_AUTH_TOKEN"],
         test_mode=os.environ.get("TEST_MODE", "").lower() in ("1", "true", "yes"),
+        audit_r2_bucket=_first_env(
+            "SPOTCHECK_AUDIT_R2_BUCKET",
+            "AUDIT_R2_BUCKET",
+            "SCOREVISION_BUCKET",
+            "R2_BUCKET",
+        ),
+        audit_r2_account_id=_first_env(
+            "SPOTCHECK_AUDIT_R2_ACCOUNT_ID",
+            "AUDIT_R2_ACCOUNT_ID",
+            "CENTRAL_R2_ACCOUNT_ID",
+            "R2_ACCOUNT_ID",
+        ),
+        audit_r2_access_key_id=_first_env(
+            "SPOTCHECK_AUDIT_R2_WRITE_ACCESS_KEY_ID",
+            "AUDIT_R2_WRITE_ACCESS_KEY_ID",
+            "CENTRAL_R2_WRITE_ACCESS_KEY_ID",
+            "R2_WRITE_ACCESS_KEY_ID",
+        ),
+        audit_r2_secret_access_key=_first_env(
+            "SPOTCHECK_AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
+            "AUDIT_R2_WRITE_SECRET_ACCESS_KEY",
+            "CENTRAL_R2_WRITE_SECRET_ACCESS_KEY",
+            "R2_WRITE_SECRET_ACCESS_KEY",
+        ),
+        audit_r2_prefix=audit_prefix,
     )
