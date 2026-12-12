@@ -1,4 +1,6 @@
 from datetime import datetime
+from typing import Any
+
 from pydantic import BaseModel
 
 
@@ -14,3 +16,6 @@ class PendingSpotcheck(BaseModel):
     challenge_id: str
     challenge_url: str
     original_score: float
+    groundtruth_type: str = ""
+    pillar_weights: dict[str, float] | None = None
+    original_predictions: list[dict[str, Any]] | dict[str, Any] | None = None

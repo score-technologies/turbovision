@@ -723,19 +723,76 @@ def _ranked_private_rows(
     rows: list[dict[str, float | int | str]],
     *,
     min_samples: int,
+    winner_uid: int | None = None,
+    dedupe_coldkeys: bool = True,
+    dedupe_image_digests: bool = True,
 ) -> list[dict[str, float | int | str]]:
     positive_rows = [
         row
         for row in rows
         if abs(float(row.get("avg_score", 0.0) or 0.0)) > 1e-12
     ]
-    top_rows = _top_rows(
+    sorted_rows = _top_rows(
         positive_rows,
         min_samples=min_samples,
-        top_k=len(PRIVATE_TRACK_RANKED_WEIGHT_SHARES),
+        top_k=len(positive_rows),
     )
+    if winner_uid is not None:
+        winner_idx = next(
+            (
+                idx
+                for idx, row in enumerate(sorted_rows)
+                if int(row.get("uid", -1)) == int(winner_uid)
+            ),
+            None,
+        )
+        if winner_idx is None:
+            # Winner was routed to fallback/TARGET_UID or disqualified from eligible pool;
+            # never fall back to awarding 80% to the top rejected provisional copycat.
+            return []
+        if winner_idx > 0:
+            sorted_rows.insert(0, sorted_rows.pop(winner_idx))
+
+    if any(row.get("tiebreak_rank") is not None for row in sorted_rows):
+        ranked_first = sorted(
+            [row for row in sorted_rows if row.get("tiebreak_rank") is not None],
+            key=lambda r: int(r["tiebreak_rank"]),
+        )
+        unranked_rest = [row for row in sorted_rows if row.get("tiebreak_rank") is None]
+        sorted_rows = ranked_first + unranked_rest
+
+    enforce_non_empty_coldkey = dedupe_coldkeys and any(
+        bool(str(r.get("coldkey") or "").strip()) for r in sorted_rows
+    )
+    selected_rows: list[dict[str, float | int | str]] = []
+    seen_coldkeys: set[str] = set()
+    seen_digests: set[str] = set()
+    for row in sorted_rows:
+        is_winner_row = winner_uid is not None and int(row.get("uid", -1)) == int(winner_uid)
+        if not is_winner_row and row.get("tiebreak_clone"):
+            continue
+        coldkey = ""
+        if dedupe_coldkeys:
+            coldkey = str(row.get("coldkey") or "").strip()
+            if enforce_non_empty_coldkey and not coldkey and not is_winner_row:
+                continue
+            if coldkey and coldkey in seen_coldkeys:
+                continue
+        digest = ""
+        if dedupe_image_digests:
+            digest = str(row.get("image_digest") or "").strip()
+            if digest and digest in seen_digests:
+                continue
+        if dedupe_coldkeys and coldkey:
+            seen_coldkeys.add(coldkey)
+        if dedupe_image_digests and digest:
+            seen_digests.add(digest)
+        selected_rows.append(row)
+        if len(selected_rows) >= len(PRIVATE_TRACK_RANKED_WEIGHT_SHARES):
+            break
+
     ranked_rows: list[dict[str, float | int | str]] = []
-    for idx, row in enumerate(top_rows):
+    for idx, row in enumerate(selected_rows):
         ranked = dict(row)
         ranked["rank"] = idx + 1
         ranked["weight_share"] = PRIVATE_TRACK_RANKED_WEIGHT_SHARES[idx]
@@ -748,9 +805,20 @@ def _private_ranked_weight_allocations(
     *,
     elem_weight: float,
     min_samples: int,
+    winner_uid: int | None = None,
+    dedupe_coldkeys: bool = True,
+    dedupe_image_digests: bool = True,
 ) -> list[tuple[int, float, dict[str, float | int | str]]]:
     allocations: list[tuple[int, float, dict[str, float | int | str]]] = []
-    for idx, row in enumerate(_ranked_private_rows(rows, min_samples=min_samples)):
+    for idx, row in enumerate(
+        _ranked_private_rows(
+            rows,
+            min_samples=min_samples,
+            winner_uid=winner_uid,
+            dedupe_coldkeys=dedupe_coldkeys,
+            dedupe_image_digests=dedupe_image_digests,
+        )
+    ):
         try:
             uid = int(row["uid"])
         except Exception:
@@ -1130,6 +1198,7 @@ async def weights_loop(
                                 sample_rows_all,
                                 elem_weight=float(elem_weight),
                                 min_samples=min_samples,
+                                winner_uid=winner_uid,
                             )
                             private_ranked_rows = [row for _uid, _share, row in ranked_allocations]
                             if ranked_allocations:
