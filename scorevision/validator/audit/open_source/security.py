@@ -87,6 +87,11 @@ ALLOWED_SUFFIXES = {
 }
 MAX_MINER_PY_BYTES = 1024 * 1024
 MAX_REPO_PY_BYTES = 4 * 1024 * 1024
+# A repo ships exactly one model, and everything that is not that .onnx must fit
+# in this budget. Without the cap a second model could ride along as base64 in a
+# .py, .json, .txt or suffix-less file and be loaded from bytes. Code, configs and
+# licences of real miners stay well under it.
+MAX_NON_ONNX_BYTES = 256 * 1024
 DISALLOWED_BINARY_SUFFIXES = {
     ".so",
     ".dylib",
@@ -222,6 +227,7 @@ def _scan_repo_python(repo_path: Path) -> None:
 
 def _validate_repo_artifacts(repo_path: Path, max_repo_bytes: int) -> tuple[int, int]:
     total_bytes = 0
+    non_onnx_bytes = 0
     onnx_count = 0
     symlink_root = _symlink_root(repo_path)
     for p in repo_path.rglob("*"):
@@ -232,10 +238,13 @@ def _validate_repo_artifacts(repo_path: Path, max_repo_bytes: int) -> tuple[int,
         if "__pycache__" in p.parts or p.suffix.lower() == ".pyc":
             continue
 
-        total_bytes += p.stat().st_size
+        size = p.stat().st_size
+        total_bytes += size
         suffix = p.suffix.lower()
         if suffix == ".onnx":
             onnx_count += 1
+        else:
+            non_onnx_bytes += size
         if suffix in DISALLOWED_BINARY_SUFFIXES:
             raise ValueError(f"disallowed_binary_artifact:{p.name}")
         if suffix and suffix not in ALLOWED_SUFFIXES:
@@ -245,7 +254,74 @@ def _validate_repo_artifacts(repo_path: Path, max_repo_bytes: int) -> tuple[int,
         raise ValueError(f"repo_size_exceeded:{total_bytes}>{max_repo_bytes}")
     if onnx_count == 0:
         raise ValueError("no_onnx_model_found")
+    if onnx_count > 1:
+        raise ValueError(f"multiple_onnx_models_found:{onnx_count}")
+    if non_onnx_bytes > MAX_NON_ONNX_BYTES:
+        raise ValueError(f"non_onnx_files_too_large:{non_onnx_bytes}>{MAX_NON_ONNX_BYTES}")
     return total_bytes, onnx_count
+
+
+ONNX_CONTROL_FLOW_OPS = frozenset({"If", "Loop", "Scan"})
+_ONNX_GRAPH_MARKERS = (
+    "onnx_unreadable",
+    "onnx_control_flow_not_allowed",
+    "onnx_subgraph_not_allowed",
+    "onnx_local_functions_not_allowed",
+    "onnx_single_input_required",
+    "onnx_single_output_required",
+    "onnx_dynamic_input_shape",
+)
+
+
+def _validate_onnx_graph(repo_path: Path) -> None:
+    """Refuse a model that can choose at run time which part of itself to run.
+
+    Latency is measured on the challenges the checker samples. A graph with
+    control flow (an If on an input flag or on the input size, a Loop or Scan)
+    can carry two full models and run the heavy one only where it is not
+    measured, so control flow and every other kind of subgraph are refused,
+    and so are model-local functions, which could hide them. The model must
+    also take one input of one fixed shape: onnxruntime then refuses any other
+    size, so miner.py cannot pick a path by what it feeds in. It must have one
+    output as well: onnxruntime only computes what the requested outputs need,
+    so two merged models with an output each could still be run one at a time.
+    Two models merged into one output are allowed: both run on every frame,
+    and the latency measured is theirs.
+
+    Runs in the worker: the file is untrusted protobuf, and the worker holds
+    no key and has no network.
+    """
+    import onnx
+
+    models = [p for p in repo_path.rglob("*.onnx") if p.is_file()]
+    if len(models) != 1:
+        raise ValueError(f"multiple_onnx_models_found:{len(models)}")
+    try:
+        model = onnx.load(str(models[0]), load_external_data=False)
+    except Exception:
+        raise ValueError("onnx_unreadable") from None
+
+    if len(model.functions):
+        raise ValueError("onnx_local_functions_not_allowed")
+
+    graph = model.graph
+    for node in graph.node:
+        if node.op_type in ONNX_CONTROL_FLOW_OPS:
+            raise ValueError(f"onnx_control_flow_not_allowed:{node.op_type}")
+        for attr in node.attribute:
+            if attr.type in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS) or attr.HasField("g") or len(attr.graphs):
+                raise ValueError(f"onnx_subgraph_not_allowed:{node.op_type}")
+
+    constants = {t.name for t in graph.initializer}
+    inputs = [i for i in graph.input if i.name not in constants]
+    if len(inputs) != 1:
+        raise ValueError(f"onnx_single_input_required:{len(inputs)}")
+    if len(graph.output) != 1:
+        raise ValueError(f"onnx_single_output_required:{len(graph.output)}")
+    tensor_type = inputs[0].type.tensor_type
+    dims = list(tensor_type.shape.dim) if tensor_type.HasField("shape") else []
+    if not dims or any(not d.HasField("dim_value") or d.dim_value <= 0 for d in dims):
+        raise ValueError("onnx_dynamic_input_shape")
 
 
 def _decode_payload_frames(frames: list[dict[str, Any]]) -> tuple[list[Any], list[int]]:
@@ -472,7 +548,108 @@ _SENSITIVE_PATH_PATTERN = re.compile(
 )
 
 
-def _install_sandbox_audit_hook(repo_path: Path) -> None:
+CV2_MODEL_LOADING_BLOCKED = "sandbox_blocked:cv2_model_loading"
+_CV2_DNN_LOADER_PREFIXES = (
+    "readNet",
+    "readTensorFromONNX",
+    "readTorchBlob",
+    "Net_readFromModelOptimizer",
+    "shrinkCaffeModel",
+    "writeTextGraph",
+)
+
+
+def _disable_cv2_model_loading() -> frozenset[str]:
+    """Take away OpenCV's ways to load and run a model; keep the rest of cv2.
+
+    cv2.dnn reads an .onnx by path in native code, past the audit hook, and
+    Net.forward(name) stops at any node, so it could run one half of a merged
+    graph that onnxruntime only runs whole. The loaders go: the read* functions
+    are replaced wherever they are referenced, so no copy is left to find, and
+    Net and every Model class get a constructor that refuses, which also covers
+    reaching them through object.__subclasses__(). The G-API inference backends
+    are disabled the same way. NMSBoxes, blobFromImage and the other helpers
+    miners use stay as they are.
+
+    Returns the cv2 modules already loaded: importing one of them again can only
+    be an attempt to rebuild what was removed, and the audit hook refuses it.
+    """
+    try:
+        import cv2
+    except Exception:
+        return frozenset()
+    import gc
+
+    def blocked(*args, **kwargs):
+        raise RuntimeError(CV2_MODEL_LOADING_BLOCKED)
+
+    dnn = getattr(cv2, "dnn", None)
+    functions = []
+    classes = []
+    if dnn is not None:
+        functions += [getattr(dnn, n) for n in dir(dnn) if n.startswith(_CV2_DNN_LOADER_PREFIXES)]
+        pending = [c for c in (getattr(dnn, "Net", None), getattr(dnn, "Model", None)) if c is not None]
+        while pending:
+            cls = pending.pop()
+            classes.append(cls)
+            pending += cls.__subclasses__()
+    gapi = getattr(cv2, "gapi", None)
+    for backend in ("onnx", "ie", "ov"):
+        mod = getattr(gapi, backend, None)
+        if mod is None:
+            continue
+        if callable(getattr(mod, "params", None)):
+            functions.append(mod.params)
+        if isinstance(getattr(mod, "PyParams", None), type):
+            classes.append(mod.PyParams)
+
+    for fn in functions:
+        for ref in gc.get_referrers(fn):
+            if isinstance(ref, dict):
+                for key, value in list(ref.items()):
+                    if value is fn:
+                        ref[key] = blocked
+    for cls in classes:
+        cls.__new__ = staticmethod(blocked)
+        cls.__init__ = blocked
+        for name in [n for n in vars(cls) if n.startswith("read")]:
+            setattr(cls, name, staticmethod(blocked))
+
+    return frozenset(m for m in sys.modules if m == "cv2" or m.startswith("cv2."))
+
+
+ORT_MODEL_SAVING_BLOCKED = "sandbox_blocked:onnxruntime_model_saving"
+
+
+def _disable_onnxruntime_model_saving() -> frozenset[str]:
+    """Stop onnxruntime from writing the model it loaded to a file.
+
+    SessionOptions.optimized_model_filepath makes onnxruntime save the graph it
+    loaded, weights included, from native code, past the audit hook. Python
+    could then read that copy, which is not the repo's .onnx, cut the graph and
+    run half of it. The property is replaced by one that refuses to be set; the
+    original is not kept, so there is nothing left to call. It is the only way
+    onnxruntime saves a model: the config entries about saved models do nothing
+    without it.
+
+    Returns the onnxruntime modules already loaded, for the audit hook to refuse
+    importing them again.
+    """
+    try:
+        from onnxruntime.capi import _pybind_state
+    except Exception:
+        return frozenset()
+
+    def refuse(self, value):
+        raise RuntimeError(ORT_MODEL_SAVING_BLOCKED)
+
+    options = getattr(_pybind_state, "SessionOptions", None)
+    if options is not None and hasattr(options, "optimized_model_filepath"):
+        options.optimized_model_filepath = property(lambda self: "", refuse)
+    return frozenset(m for m in sys.modules if m == "onnxruntime" or m.startswith("onnxruntime."))
+
+
+def _install_sandbox_audit_hook(repo_path: Path, guarded_modules: frozenset[str] = frozenset()) -> None:
     """Refuse network, processes, native calls and secret files for the worker's life.
 
     Installed before miner.py is imported, so it also covers what a repo does at
@@ -482,11 +659,23 @@ def _install_sandbox_audit_hook(repo_path: Path) -> None:
 
     It also refuses to compile any file under the repo that the parent did not
     scan, which is how code would arrive from a zip disguised as an artifact.
+
+    It refuses to import again a cv2 or onnxruntime module loaded before the
+    miner, since that could rebuild what _disable_cv2_model_loading and
+    _disable_onnxruntime_model_saving removed.
+
+    And it refuses to open the repo's .onnx from Python. onnxruntime opens the
+    file by path in native code, which this hook does not see, so loading the
+    model is unaffected; reading its bytes is only needed to cut or rewrite the
+    graph that _validate_onnx_graph accepted, for instance to run half of it.
     """
     repo_root = os.path.realpath(repo_path)
     scanned = frozenset(
         os.path.realpath(p) for p in repo_path.rglob("*.py") if "__pycache__" not in p.parts
     )
+
+    def _is_repo_model(full: str) -> bool:
+        return full.lower().endswith(".onnx") and full.startswith(repo_root + os.sep)
 
     def _as_text(value) -> str | None:
         if isinstance(value, bytes):
@@ -502,10 +691,21 @@ def _install_sandbox_audit_hook(repo_path: Path) -> None:
             raise RuntimeError(NETWORK_BLOCKED)
         if event in _BLOCKED_AUDIT_EVENTS:
             raise RuntimeError(f"sandbox_blocked:{event}")
+        if event == "import" and args and args[0] in guarded_modules:
+            raise RuntimeError(CV2_MODEL_LOADING_BLOCKED if args[0].startswith("cv2") else ORT_MODEL_SAVING_BLOCKED)
         if event == "open" and args:
             path = _as_text(args[0])
-            if path and _SENSITIVE_PATH_PATTERN.search(os.path.realpath(path)):
-                raise PermissionError("sandbox_blocked:open")
+            if path:
+                full = os.path.realpath(path)
+                if _SENSITIVE_PATH_PATTERN.search(full):
+                    raise PermissionError("sandbox_blocked:open")
+                if _is_repo_model(full):
+                    raise PermissionError("sandbox_blocked:onnx_read")
+        if event in ("os.link", "os.rename") and args:
+            # A second name for the model would not end in .onnx.
+            source = _as_text(args[0])
+            if source and _is_repo_model(os.path.realpath(source)):
+                raise PermissionError("sandbox_blocked:onnx_read")
         if event == "compile" and len(args) > 1:
             filename = _as_text(args[1])
             if filename and not filename.startswith("<"):
@@ -567,8 +767,12 @@ def _worker_main(conn, *, memory_bytes: int, cpu_seconds: int):
                     _send_json(conn, {"ok": False, "error": "miner.py missing in HF repo"})
                     continue
 
+                _validate_onnx_graph(repo_path)
+
+                guarded_modules = _disable_cv2_model_loading() | _disable_onnxruntime_model_saving()
+
                 # From here on the worker runs miner code, import time included.
-                _install_sandbox_audit_hook(repo_path)
+                _install_sandbox_audit_hook(repo_path, guarded_modules)
                 miner = _load_miner_from_hf_repo(path_hf_repo=repo_path, filename="miner.py", classname="Miner")
                 _validate_miner_interface(miner)
 
@@ -677,6 +881,8 @@ _SAFE_DETAIL_MARKERS = (
     "miner_missing_predict_batch",
     "predict_batch_signature_invalid",
     "sandbox_blocked",
+    "multiple_onnx_models_found",
+    *_ONNX_GRAPH_MARKERS,
 )
 
 
@@ -718,7 +924,7 @@ def _public_worker_error(raw: Any) -> str:
     if marker:
         if marker == "sandbox_blocked":
             event = detail.split(":", 1)[1] if ":" in detail else ""
-            if event in _BLOCKED_AUDIT_EVENTS or event in {"open", "unscanned_code"}:
+            if event in _BLOCKED_AUDIT_EVENTS or event in {"open", "unscanned_code", "onnx_read", "cv2_model_loading", "onnxruntime_model_saving"}:
                 return f"{out}:sandbox_blocked:{event}"
             return f"{out}:sandbox_blocked"
         return f"{out}:{marker}"
