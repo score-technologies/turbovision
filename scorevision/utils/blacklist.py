@@ -600,6 +600,7 @@ HARDCODED_BLACKLIST_HOTKEYS: set[str] = {
     "5DoPhw6nEuAGGTtcxatLcdKSgJpiL1kYncMLGBhTVXf5oiRo",
     "5DPw3QgJyhVJLe2LN97pyVxxepgTA6T8wbjDKsC3ccBZCimD",
     "5D5A2RYnauuyjH2ifChcQRxuUVByZgHsGwprzPRMGpoMRtNU",
+    "5DJLjmw2jLnzSVMaWLUez46CbkmyfFkocQzpXinZm2zjZa4U",
 }
 
 
