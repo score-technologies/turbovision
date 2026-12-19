@@ -4,6 +4,7 @@ import time
 
 import httpx
 
+from scorevision.utils.request_signing import build_fiber_signed_headers
 from scorevision.utils.schemas import ChallengeRequest, ChallengeResponse
 
 READINESS_TIMEOUT_S = 300
@@ -18,10 +19,18 @@ class ResponseTooLargeError(Exception):
 async def _post_with_size_limit(
     client: httpx.AsyncClient,
     url: str,
-    payload: dict,
+    payload: dict | bytes,
     headers: dict[str, str],
 ) -> httpx.Response:
-    async with client.stream("POST", url, json=payload, headers=headers) as response:
+    request_headers = dict(headers)
+    request_kwargs: dict = {"headers": request_headers}
+    if isinstance(payload, (bytes, bytearray)):
+        request_headers.setdefault("Content-Type", "application/json")
+        request_kwargs["content"] = bytes(payload)
+    else:
+        request_kwargs["json"] = payload
+
+    async with client.stream("POST", url, **request_kwargs) as response:
         content_length = response.headers.get("content-length")
         if content_length is not None:
             try:
@@ -49,7 +58,7 @@ async def wait_for_ready(miner_url: str) -> bool:
     deadline = time.monotonic() + READINESS_TIMEOUT_S
     while time.monotonic() < deadline:
         try:
-            async with httpx.AsyncClient(timeout=5) as client:
+            async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
                 response = await client.get(f"{miner_url}/docs")
                 if response.status_code == 200:
                     return True
@@ -61,27 +70,47 @@ async def wait_for_ready(miner_url: str) -> bool:
 
 async def send_challenge(
     challenge_id: str,
-    video_url: str,
+    video_url: str | None,
     timeout_s: float,
     miner_url: str,
     miner_hotkey: str = "",
+    keypair=None,
+    image_url: str | None = None,
 ) -> tuple[ChallengeResponse | None, float, bool]:
-    request = ChallengeRequest(challenge_id=challenge_id, video_url=video_url)
+    request = ChallengeRequest(
+        challenge_id=challenge_id,
+        video_url=video_url,
+        image_url=image_url,
+    )
+    excluded_fields: set[str] = set()
+    if request.image_url is None:
+        excluded_fields.add("image_url")
+    if request.video_url is None:
+        excluded_fields.add("video_url")
+    payload_bytes = request.model_dump_json(exclude=excluded_fields).encode()
     start = time.perf_counter()
 
-    headers = {}
-    if miner_hotkey:
-        headers["X-Miner-Hotkey"] = miner_hotkey
+    if keypair is not None:
+        headers = build_fiber_signed_headers(
+            keypair,
+            payload_bytes,
+            miner_hotkey=miner_hotkey,
+        )
+    else:
+        headers = {}
+        if miner_hotkey:
+            headers["X-Miner-Hotkey"] = miner_hotkey
 
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout=timeout_s)
+            timeout=httpx.Timeout(timeout=timeout_s),
+            follow_redirects=False,
         ) as client:
             response = await asyncio.wait_for(
                 _post_with_size_limit(
                     client,
                     f"{miner_url}/challenge",
-                    request.model_dump(),
+                    payload_bytes,
                     headers,
                 ),
                 timeout=timeout_s,
