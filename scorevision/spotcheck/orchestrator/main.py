@@ -34,6 +34,7 @@ from scorevision.spotcheck.orchestrator.pending_spotcheck_client import (
 )
 from scorevision.spotcheck.runner.url_validator import is_video_url_allowed
 from scorevision.utils.docker_hub import (
+    InvalidManifestError,
     check_image_accessible,
     exceeds_size_limit,
     fetch_image_size_gb,
@@ -191,9 +192,33 @@ async def _run_single_spotcheck(
             )
         return
 
-    image_size_gb = await fetch_image_size_gb(
-        target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token
-    )
+    try:
+        image_size_gb = await fetch_image_size_gb(
+            target["image_repo"], image_ref, ghcr_pat=cfg.ghcr_token
+        )
+    except InvalidManifestError as exc:
+        logger.warning(
+            "REJECTED %s — invalid OCI/Docker manifest (%s)",
+            hotkey_short,
+            exc,
+        )
+        if not cfg.test_mode:
+            await report_failed_spotcheck(
+                cfg.blacklist_api_url,
+                target["miner_hotkey"],
+                "image_invalid_manifest",
+                cfg.auth_token,
+            )
+            await remove_completed_spotcheck(
+                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
+            )
+        else:
+            logger.info(
+                "Test mode — skipping blacklist report and removal for %s",
+                hotkey_short,
+            )
+        return
+
     if image_size_gb is None:
         logger.warning(
             "Infrastructure failure (image size unavailable), keeping spotcheck queued for %s",
