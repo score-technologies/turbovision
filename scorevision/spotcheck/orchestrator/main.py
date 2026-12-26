@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import binascii
 import json
 import logging
 from urllib.parse import urlparse, urlunparse
@@ -23,7 +25,9 @@ from scorevision.spotcheck.orchestrator.job_executor import (
 )
 from scorevision.spotcheck.orchestrator.job_factory import (
     build_checker_job,
+    build_checker_payload_configmap,
     build_miner_job,
+    build_miner_network_policy,
     build_miner_service,
     generate_spotcheck_id,
 )
@@ -47,6 +51,7 @@ logger = logging.getLogger("orchestrator")
 INFRASTRUCTURE_REASONS = frozenset(
     {
         "infrastructure_failure",
+        "pod_unschedulable",
     }
 )
 RETRYABLE_CONTAINER_REASONS = frozenset(
@@ -89,7 +94,14 @@ async def run(cfg: SpotcheckConfig) -> None:
             )
             continue
 
-        await _run_single_spotcheck(cfg, batch_api, core_api, target)
+        try:
+            await _run_single_spotcheck(cfg, batch_api, core_api, target)
+        except Exception as exc:
+            logger.error(
+                "Unhandled spotcheck error for %s (keeping queued): %s",
+                target["miner_hotkey"][:16],
+                exc,
+            )
         delete_gpu_nodes(core_api)
 
     logger.info("Spotcheck batch complete")
@@ -182,13 +194,9 @@ async def _run_single_spotcheck(
                 "image_unavailable",
                 cfg.auth_token,
             )
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
-            )
+            await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
         else:
-            logger.info(
-                "Test mode — skipping blacklist report and removal for %s", hotkey_short
-            )
+            logger.info("Test mode — skipping blacklist report and removal for %s", hotkey_short)
         return
 
     image_size_gb = await fetch_image_size_gb(
@@ -216,18 +224,12 @@ async def _run_single_spotcheck(
                 "image_too_large",
                 cfg.auth_token,
             )
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
-            )
+            await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
         else:
-            logger.info(
-                "Test mode — skipping blacklist report and removal for %s", hotkey_short
-            )
+            logger.info("Test mode — skipping blacklist report and removal for %s", hotkey_short)
         return
 
-    ground_truth = await fetch_ground_truth(
-        cfg.gt_api_url, target["challenge_id"], cfg.auth_token
-    )
+    ground_truth = await fetch_ground_truth(cfg.gt_api_url, target["challenge_id"], cfg.auth_token)
     if not ground_truth:
         logger.warning("Skipping %s — no ground truth", hotkey_short)
         return
@@ -236,9 +238,7 @@ async def _run_single_spotcheck(
 
     for attempt in range(1 + cfg.max_spotcheck_retries):
         if attempt > 0:
-            logger.info(
-                "Retry %d/%d for %s", attempt, cfg.max_spotcheck_retries, hotkey_short
-            )
+            logger.info("Retry %d/%d for %s", attempt, cfg.max_spotcheck_retries, hotkey_short)
 
         reason = await _attempt_spotcheck(
             cfg,
@@ -258,9 +258,7 @@ async def _run_single_spotcheck(
                 logger.info("Test mode — skipping removal for %s", hotkey_short)
             return
 
-        is_infra_failure = reason in INFRASTRUCTURE_REASONS or _is_gpu_preemption(
-            core_api, reason
-        )
+        is_infra_failure = reason in INFRASTRUCTURE_REASONS or _is_gpu_preemption(core_api, reason)
 
         if reason == "image_pull_failed":
             logger.warning("FAILED: %s — image no longer available", hotkey_short)
@@ -284,15 +282,12 @@ async def _run_single_spotcheck(
         if (
             is_infra_failure or reason in RETRYABLE_CONTAINER_REASONS
         ) and attempt < cfg.max_spotcheck_retries:
-            logger.warning(
-                "Spotcheck failure (%s), will retry %s", reason, hotkey_short
-            )
+            logger.warning("Spotcheck failure (%s), will retry %s", reason, hotkey_short)
             continue
 
         if is_infra_failure:
             logger.warning(
-                "Infrastructure failure (%s) after retries, "
-                "keeping spotcheck queued for %s",
+                "Infrastructure failure (%s) after retries, keeping spotcheck queued for %s",
                 reason,
                 hotkey_short,
             )
@@ -307,17 +302,30 @@ async def _run_single_spotcheck(
                     cfg.auth_token,
                 )
             else:
-                logger.info(
-                    "Test mode — skipping blacklist report for %s", hotkey_short
-                )
+                logger.info("Test mode — skipping blacklist report for %s", hotkey_short)
 
         if not cfg.test_mode:
-            await remove_completed_spotcheck(
-                cfg.spotcheck_api_url, challenge_id, cfg.auth_token
-            )
+            await remove_completed_spotcheck(cfg.spotcheck_api_url, challenge_id, cfg.auth_token)
         else:
             logger.info("Test mode — skipping removal for %s", hotkey_short)
         return
+
+
+INLINE_ENV_PAYLOAD_LIMIT_BYTES = 32_768
+HARD_ENV_PAYLOAD_LIMIT_BYTES = 64_000
+# Leave >148 KiB headroom below Kubernetes' 1 MiB (1,048,576-byte) ConfigMap limit.
+MAX_CONFIGMAP_PAYLOAD_BYTES = 900_000
+MAX_ORIGINAL_PREDICTIONS_PAYLOAD_BYTES = 700_000
+MIN_CONFIGMAP_PREDICTIONS_HEADROOM_BYTES = 64_000
+CHECKER_INFRA_WAITING_REASONS = frozenset(
+    {
+        "CreateContainerConfigError",
+        "CreateContainerError",
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "InvalidImageName",
+    }
+)
 
 
 async def _attempt_spotcheck(
@@ -330,14 +338,17 @@ async def _attempt_spotcheck(
     spotcheck_id = generate_spotcheck_id(target["miner_hotkey"], target["challenge_id"])
 
     allowed_domains = frozenset(
-        domain.strip().lower()
-        for domain in cfg.allowed_video_domains.split(",")
-        if domain.strip()
+        domain.strip().lower() for domain in cfg.allowed_video_domains.split(",") if domain.strip()
     )
     try:
         miner_video_url = _rewrite_video_url(target["video_url"], allowed_domains)
     except ValueError:
         return "video_url_rejected"
+
+    networking_api = getattr(core_api, "networking_api", None)
+    if cfg.enable_network_policy and networking_api is None:
+        logger.error("NetworkPolicy enabled but networking_api unavailable — failing closed")
+        return "infrastructure_failure"
 
     miner_job = build_miner_job(
         cfg,
@@ -347,7 +358,64 @@ async def _attempt_spotcheck(
         image_digest=target.get("image_digest", ""),
         miner_hotkey=target["miner_hotkey"],
     )
+    network_policy = (
+        build_miner_network_policy(cfg, spotcheck_id) if cfg.enable_network_policy else None
+    )
     service = build_miner_service(cfg, spotcheck_id)
+    raw_orig_preds = target.get("original_predictions")
+    orig_preds_json = (
+        json.dumps(raw_orig_preds, separators=(",", ":")) if raw_orig_preds is not None else ""
+    )
+    raw_pillar_weights = target.get("pillar_weights")
+    pillar_weights_json = (
+        json.dumps(raw_pillar_weights, separators=(",", ":"))
+        if raw_pillar_weights is not None
+        else ""
+    )
+
+    gt_bytes = len(ground_truth_json.encode("utf-8"))
+    orig_bytes = len(orig_preds_json.encode("utf-8"))
+    payload_bytes = gt_bytes + orig_bytes
+    if gt_bytes > MAX_CONFIGMAP_PAYLOAD_BYTES - MIN_CONFIGMAP_PREDICTIONS_HEADROOM_BYTES:
+        logger.error(
+            "Ground truth payload (%d bytes) exceeds safe ConfigMap limit (%d bytes)",
+            gt_bytes,
+            MAX_CONFIGMAP_PAYLOAD_BYTES,
+        )
+        return "infrastructure_failure"
+    max_orig_bytes = min(
+        MAX_ORIGINAL_PREDICTIONS_PAYLOAD_BYTES,
+        MAX_CONFIGMAP_PAYLOAD_BYTES - gt_bytes,
+    )
+    if orig_bytes > max_orig_bytes:
+        logger.warning(
+            "Miner original_predictions payload (%d bytes) exceeds safe spotcheck limit (%d bytes)",
+            orig_bytes,
+            max_orig_bytes,
+        )
+        return "spotcheck_payload_too_large"
+
+    if not _validate_signing_secret(core_api, cfg):
+        return "infrastructure_failure"
+
+    payload_configmap = None
+    payload_configmap_name = ""
+    if payload_bytes > INLINE_ENV_PAYLOAD_LIMIT_BYTES:
+        if hasattr(core_api, "create_namespaced_config_map"):
+            payload_configmap = build_checker_payload_configmap(
+                cfg,
+                spotcheck_id=spotcheck_id,
+                ground_truth_json=ground_truth_json,
+                original_predictions_json=orig_preds_json,
+            )
+            payload_configmap_name = payload_configmap.metadata.name
+        elif payload_bytes > HARD_ENV_PAYLOAD_LIMIT_BYTES:
+            logger.error(
+                "Checker payload (%d bytes) exceeds safe env limit and ConfigMap API unavailable",
+                payload_bytes,
+            )
+            return "infrastructure_failure"
+
     checker_job = build_checker_job(
         cfg,
         spotcheck_id=spotcheck_id,
@@ -356,13 +424,42 @@ async def _attempt_spotcheck(
         ground_truth_json=ground_truth_json,
         original_score=target["original_score"],
         miner_hotkey=target["miner_hotkey"],
+        groundtruth_type=str(target.get("groundtruth_type") or ""),
+        original_predictions_json=orig_preds_json,
+        pillar_weights_json=pillar_weights_json,
+        payload_configmap_name=payload_configmap_name,
     )
 
     miner_job_name = miner_job.metadata.name
     service_name = service.metadata.name
+    policy_name = network_policy.metadata.name if network_policy is not None else None
     checker_job_name = None
+    policy_created = False
+    configmap_created = False
+    miner_job_created = False
 
     try:
+        if network_policy is not None:
+            try:
+                networking_api.create_namespaced_network_policy(cfg.namespace, network_policy)
+                policy_created = True
+            except Exception as exc:
+                logger.error("Failed to create NetworkPolicy %s: %s", policy_name, exc)
+                return "infrastructure_failure"
+
+        if payload_configmap is not None:
+            try:
+                core_api.create_namespaced_config_map(cfg.namespace, payload_configmap)
+                configmap_created = True
+            except Exception as exc:
+                logger.error(
+                    "Failed to create payload ConfigMap %s: %s",
+                    payload_configmap_name,
+                    exc,
+                )
+                return "infrastructure_failure"
+
+        miner_job_created = True
         create_miner_job(batch_api, miner_job)
         create_miner_service(core_api, service)
 
@@ -371,6 +468,8 @@ async def _attempt_spotcheck(
         ):
             if _is_image_pull_failure(core_api, spotcheck_id, cfg.namespace):
                 return "image_pull_failed"
+            if _is_pod_unschedulable(core_api, spotcheck_id, cfg.namespace):
+                return "pod_unschedulable"
             return "miner_not_ready"
 
         checker_job_name = submit_job(batch_api, checker_job)
@@ -383,11 +482,155 @@ async def _attempt_spotcheck(
         if status == "Complete" and result and result.get("status") == "PASS":
             return None
 
+        if result is None and _is_checker_config_failure(core_api, spotcheck_id, cfg.namespace):
+            logger.error(
+                "Checker pod %s failed due to startup/configuration error; "
+                "classifying as infrastructure_failure",
+                spotcheck_id,
+            )
+            return "infrastructure_failure"
+
         return _failure_reason(status, result)
     finally:
         if checker_job_name:
             cleanup_job(batch_api, checker_job_name, cfg.namespace)
-        cleanup_miner(batch_api, core_api, miner_job_name, service_name, cfg.namespace)
+        miner_terminated = True
+        if miner_job_created:
+            miner_terminated = (
+                cleanup_miner(
+                    batch_api,
+                    core_api,
+                    miner_job_name,
+                    service_name,
+                    cfg.namespace,
+                    spotcheck_id=spotcheck_id,
+                )
+                is True
+            )
+        if configmap_created and payload_configmap_name:
+            try:
+                core_api.delete_namespaced_config_map(payload_configmap_name, cfg.namespace)
+            except Exception:
+                logger.warning(
+                    "Failed to delete payload ConfigMap %s in namespace %s",
+                    payload_configmap_name,
+                    cfg.namespace,
+                )
+        if policy_created and policy_name and networking_api is not None:
+            if not miner_terminated:
+                logger.warning(
+                    "Retaining network policy %s in namespace %s because miner job/pod "
+                    "termination was not confirmed",
+                    policy_name,
+                    cfg.namespace,
+                )
+            else:
+                try:
+                    networking_api.delete_namespaced_network_policy(policy_name, cfg.namespace)
+                except Exception:
+                    logger.warning(
+                        "Failed to delete network policy %s in namespace %s",
+                        policy_name,
+                        cfg.namespace,
+                    )
+
+
+def _extract_signing_seed(secret: object) -> str | None:
+    data = getattr(secret, "data", None)
+    string_data = getattr(secret, "string_data", None)
+    if data is None and string_data is None:
+        return None
+    if isinstance(data, dict) and data.get("seed") is not None:
+        raw_b64 = data["seed"]
+        if not isinstance(raw_b64, (str, bytes)):
+            return None
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True).decode("utf-8").strip()
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return None
+        return decoded or None
+    if isinstance(string_data, dict) and string_data.get("seed") is not None:
+        decoded = str(string_data["seed"]).strip()
+        return decoded or None
+    return None
+
+
+def _validate_signing_secret(core_api: k8s.CoreV1Api, cfg: SpotcheckConfig) -> bool:
+    if not cfg.signing_secret_name:
+        return True
+    reader = getattr(core_api, "read_namespaced_secret", None)
+    if not callable(reader):
+        return True
+    try:
+        secret = reader(cfg.signing_secret_name, cfg.namespace)
+    except Exception as exc:
+        if getattr(exc, "status", None) == 403:
+            logger.warning(
+                "Orchestrator lacks RBAC to read signing Secret %s/%s; "
+                "relying on checker pod status inspection",
+                cfg.namespace,
+                cfg.signing_secret_name,
+            )
+            return True
+        logger.error(
+            "Signing Secret %s/%s could not be read (%s)",
+            cfg.namespace,
+            cfg.signing_secret_name,
+            type(exc).__name__,
+        )
+        return False
+
+    seed = _extract_signing_seed(secret)
+    if not seed:
+        logger.error(
+            "Signing Secret %s/%s is missing a valid non-empty base64 'seed' key",
+            cfg.namespace,
+            cfg.signing_secret_name,
+        )
+        return False
+
+    try:
+        from bittensor_wallet import Keypair
+
+        Keypair.create_from_seed(seed)
+    except Exception as exc:
+        logger.error(
+            "Signing Secret %s/%s contains an unusable 'seed' (%s)",
+            cfg.namespace,
+            cfg.signing_secret_name,
+            type(exc).__name__,
+        )
+        return False
+    return True
+
+
+def _is_checker_config_failure(
+    core_api: k8s.CoreV1Api,
+    spotcheck_id: str,
+    namespace: str,
+) -> bool:
+    selector = f"spotcheck-id={spotcheck_id},role=checker"
+    try:
+        pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
+        for pod in pods.items:
+            statuses = list(pod.status.container_statuses or []) + list(
+                pod.status.init_container_statuses or []
+            )
+            for status in statuses:
+                if status.state and status.state.waiting:
+                    reason = status.state.waiting.reason or ""
+                    if reason in CHECKER_INFRA_WAITING_REASONS:
+                        return True
+            for cond in pod.status.conditions or []:
+                if (
+                    cond.type == "PodScheduled"
+                    and cond.status == "False"
+                    and cond.reason == "Unschedulable"
+                ):
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def _is_image_pull_failure(
@@ -410,6 +653,26 @@ def _is_image_pull_failure(
     return False
 
 
+def _is_pod_unschedulable(
+    core_api: k8s.CoreV1Api,
+    spotcheck_id: str,
+    namespace: str,
+) -> bool:
+    selector = f"spotcheck-id={spotcheck_id},role=miner"
+    try:
+        pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
+        for pod in pods.items:
+            for cond in getattr(pod.status, "conditions", None) or []:
+                if (
+                    getattr(cond, "type", "") == "PodScheduled"
+                    and getattr(cond, "reason", "") == "Unschedulable"
+                ):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def _is_gpu_preemption(core_api: k8s.CoreV1Api, reason: str) -> bool:
     if reason not in ("miner_not_ready", "spotcheck_failed", "spotcheck_job_timeout"):
         return False
@@ -418,7 +681,10 @@ def _is_gpu_preemption(core_api: k8s.CoreV1Api, reason: str) -> bool:
 
 def _failure_reason(status: str, result: dict | None) -> str:
     if result and result.get("reason"):
-        return f"spotcheck_{result['reason']}"
+        reason = str(result["reason"])
+        if reason in INFRASTRUCTURE_REASONS:
+            return reason
+        return f"spotcheck_{reason}"
     if status == "Timeout":
         return "spotcheck_job_timeout"
     return "spotcheck_failed"
@@ -436,7 +702,10 @@ def _connect_k8s() -> tuple[k8s.BatchV1Api, k8s.CoreV1Api]:
         k8s_config.load_incluster_config()
     except k8s_config.ConfigException:
         k8s_config.load_kube_config()
-    return k8s.BatchV1Api(), k8s.CoreV1Api()
+    batch_api = k8s.BatchV1Api()
+    core_api = k8s.CoreV1Api()
+    core_api.networking_api = k8s.NetworkingV1Api()
+    return batch_api, core_api
 
 
 if __name__ == "__main__":

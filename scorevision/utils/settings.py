@@ -432,7 +432,7 @@ def get_settings() -> Settings:
         AUDIT_COMMIT_RETRY_DELAY_S=float(getenv("AUDIT_COMMIT_RETRY_DELAY_S", 2.0)),
         # Private Track
         PRIVATE_CHALLENGE_INTERVAL_S=int(getenv("PRIVATE_CHALLENGE_INTERVAL_S", 1800)),
-        PRIVATE_SPOTCHECK_INTERVAL_S=int(getenv("PRIVATE_SPOTCHECK_INTERVAL_S", 18000)),
+        PRIVATE_SPOTCHECK_INTERVAL_S=int(getenv("PRIVATE_SPOTCHECK_INTERVAL_S", 1800)),
         PRIVATE_MINER_TIMEOUT_S=float(getenv("PRIVATE_MINER_TIMEOUT_S", 30.0)),
         # Validator downloads the clip before sending it to miners: warms the CDN cache and
         # skips clips the origin cannot serve in full within this budget. 0 disables.

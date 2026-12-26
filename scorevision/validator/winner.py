@@ -312,7 +312,10 @@ async def collect_recent_challenge_scores_by_validator_miner(
     eligible_uids: set[int] | None = None,
     excluded_uids: set[int] | None = None,
     compliance_failure_tuples: set[ComplianceFailureTuple] | None = None,
+    block_at_registration_by_uid: dict[int, int] | None = None,
+    enforce_lane: bool = False,
 ) -> dict[tuple[str, int], deque]:
+    normalized_lane = str(lane or "public").strip().lower() or "public"
     challenge_scores: dict[tuple[str, int], deque] = defaultdict(
         lambda: deque(maxlen=K)
     )
@@ -323,6 +326,15 @@ async def collect_recent_challenge_scores_by_validator_miner(
             payload = line.get("payload") or {}
             if payload.get("element_id") != element_id:
                 continue
+            if enforce_lane:
+                payload_lane = (
+                    str(payload.get("lane") or line.get("lane") or "public")
+                    .strip()
+                    .lower()
+                    or "public"
+                )
+                if payload_lane != normalized_lane:
+                    continue
             telemetry = payload.get("telemetry") or {}
             miner_info = telemetry.get("miner") or {}
             miner_hk = (miner_info.get("hotkey") or "").strip()
@@ -349,6 +361,10 @@ async def collect_recent_challenge_scores_by_validator_miner(
                 continue
             challenge_key = f"{validator_hk}:{challenge_id}"
             challenge_block = _extract_sample_block(line, payload, telemetry) or 0
+            if block_at_registration_by_uid is not None:
+                reg_block = block_at_registration_by_uid.get(miner_uid)
+                if reg_block is not None and challenge_block < reg_block:
+                    continue
             challenge_scores[(validator_hk, miner_uid)].append(
                 (challenge_key, float(score), int(challenge_block))
             )
@@ -389,14 +405,20 @@ async def get_winner_for_element(
     hk_to_uid = {
         hk: i for i, hk in enumerate(meta.hotkeys) if hk not in blacklisted_hotkeys
     }
+    valid_private_commitments: dict[str, tuple[int, dict]] = {}
+    earliest_private_commit_blocks: dict[str, int] = {}
     if normalized_lane == "private":
-        valid_commitments = await get_valid_private_commitments(
-            subtensor, meta, blacklisted_hotkeys, element_id=element_id
+        valid_private_commitments = await get_valid_private_commitments(
+            subtensor,
+            meta,
+            blacklisted_hotkeys,
+            element_id=element_id,
+            out_first_commit_blocks=earliest_private_commit_blocks,
         )
         hk_to_uid = {
             hk: uid
             for hk, uid in hk_to_uid.items()
-            if hk in valid_commitments and _has_challenge_axon(meta.axons[uid])
+            if hk in valid_private_commitments and _has_challenge_axon(meta.axons[uid])
         }
     uid_to_hk = {u: hk for hk, u in hk_to_uid.items()}
 
@@ -614,6 +636,7 @@ async def get_winner_for_element(
     if validator_hotkey_ss58:
         validator_uid = hk_to_uid.get(validator_hotkey_ss58)
 
+    meta_coldkeys = getattr(meta, "coldkeys", None)
     sample_rows_all: list[dict[str, float | int | str]] = []
     for uid, n in cnt_by_miner.items():
         if uid not in sums_by_miner:
@@ -629,6 +652,15 @@ async def get_winner_for_element(
             "avg_score": float(sums_by_miner[uid] / n),
             "n_challenges": int(n),
         }
+        if meta_coldkeys is not None and 0 <= int(uid) < len(meta_coldkeys):
+            coldkey = str(meta_coldkeys[int(uid)] or "").strip()
+            if coldkey:
+                row["coldkey"] = coldkey
+        if normalized_lane == "private" and hk in valid_private_commitments:
+            _cblk, cobj = valid_private_commitments[hk]
+            digest = str(cobj.get("image_digest") or "").strip()
+            if digest:
+                row["image_digest"] = digest
         commit_block = _select_representative_commit_block(
             commit_blocks_by_uid.get(uid, Counter())
         )
@@ -701,9 +733,10 @@ async def get_winner_for_element(
     )
 
     winner_from_tiebreak_only_pool = False
-    tiebreak_enabled_for_lane = (
-        settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE and normalized_lane != "private"
-    )
+    tiebreak_similar_uids: set[int] = set()
+    tiebreak_podium_uids: list[int] = []
+    tiebreak_clone_uids: set[int] = set()
+    tiebreak_enabled_for_lane = bool(settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE)
     if tiebreak_enabled_for_lane:
         try:
             similarity_threshold = tiebreak_threshold_for_profile(tiebreak_profile)
@@ -741,6 +774,13 @@ async def get_winner_for_element(
             )
 
             challenge_batch_size = settings.SCOREVISION_WINDOW_K_PER_VALIDATOR
+            reg_blocks_by_uid: dict[int, int] | None = None
+            if normalized_lane == "private" and hasattr(meta, "block_at_registration"):
+                reg_blocks_by_uid = {
+                    uid: int(meta.block_at_registration[uid])
+                    for uid in uid_to_hk
+                    if 0 <= uid < len(meta.block_at_registration)
+                }
             challenge_scores_by_validator_miner = (
                 await collect_recent_challenge_scores_by_validator_miner(
                     tail=tail,
@@ -753,18 +793,23 @@ async def get_winner_for_element(
                     eligible_uids=None,
                     excluded_uids=excluded_uids_for_tiebreak,
                     compliance_failure_tuples=compliance_failure_tuples,
+                    block_at_registration_by_uid=reg_blocks_by_uid,
+                    enforce_lane=(normalized_lane == "private"),
                 )
             )
-            (
-                challenge_scores_by_validator_miner,
-                tiebreak_warmup_zeros_dropped,
-            ) = _apply_recent_commit_initial_zero_challenge_filter(
-                challenge_scores_by_validator_miner=challenge_scores_by_validator_miner,
-                uid_to_hk=uid_to_hk,
-                first_commit_block_by_hk=first_commit_block_by_hk,
-                max_block=max_observed_block,
-                recent_commit_blocks=recent_commit_blocks,
-            )
+            if normalized_lane != "private":
+                (
+                    challenge_scores_by_validator_miner,
+                    tiebreak_warmup_zeros_dropped,
+                ) = _apply_recent_commit_initial_zero_challenge_filter(
+                    challenge_scores_by_validator_miner=challenge_scores_by_validator_miner,
+                    uid_to_hk=uid_to_hk,
+                    first_commit_block_by_hk=first_commit_block_by_hk,
+                    max_block=max_observed_block,
+                    recent_commit_blocks=recent_commit_blocks,
+                )
+            else:
+                tiebreak_warmup_zeros_dropped = 0
             if tiebreak_warmup_zeros_dropped:
                 logger.info(
                     "[window-tiebreak] Element=%s | Dropped %d initial zero-score challenge rows",
@@ -799,23 +844,29 @@ async def get_winner_for_element(
                     len(tiebreak_only_uids),
                 )
 
-            first_commit_block_by_hk_tiebreak = await _first_commit_block_by_miner(
-                netuid,
-                element_id=element_id,
-                candidate_hotkeys={
-                    uid_to_hk[uid] for uid in candidate_uids if uid in uid_to_hk
-                },
-                backfill_allowed_hotkeys={
-                    uid_to_hk[uid]
-                    for uid in recent_challenge_scores_by_miner.keys()
-                    if uid in uid_to_hk
-                },
-                first_block=first_block,
-                expired_recovery_hotkeys=(
-                    unavailable_recoveries if normalized_lane == "public" else None
-                ),
-                index_keys_by_url=index_keys_by_url,
-            )
+            if normalized_lane == "private":
+                first_commit_block_by_hk_tiebreak = {
+                    hk: int(earliest_private_commit_blocks.get(hk, block))
+                    for hk, (block, _obj) in valid_private_commitments.items()
+                }
+            else:
+                first_commit_block_by_hk_tiebreak = await _first_commit_block_by_miner(
+                    netuid,
+                    element_id=element_id,
+                    candidate_hotkeys={
+                        uid_to_hk[uid] for uid in candidate_uids if uid in uid_to_hk
+                    },
+                    backfill_allowed_hotkeys={
+                        uid_to_hk[uid]
+                        for uid in recent_challenge_scores_by_miner.keys()
+                        if uid in uid_to_hk
+                    },
+                    first_block=first_block,
+                    expired_recovery_hotkeys=(
+                        unavailable_recoveries if normalized_lane == "public" else None
+                    ),
+                    index_keys_by_url=index_keys_by_url,
+                )
             candidate_uids.difference_update(
                 hk_to_uid[hk] for hk in unavailable_recoveries if hk in hk_to_uid
             )
@@ -833,6 +884,7 @@ async def get_winner_for_element(
                 first_commit_block_by_hk=first_commit_block_by_hk_tiebreak,
                 min_common_challenges=8,
                 similarity_threshold=similarity_threshold,
+                out_similar_uids=tiebreak_similar_uids,
             )
             if final_uid != winner_uid:
                 logger.info(
@@ -843,14 +895,78 @@ async def get_winner_for_element(
                 )
                 winner_uid = final_uid
             winner_from_tiebreak_only_pool = winner_uid in tiebreak_only_uids
+            tiebreak_clone_uids.update(tiebreak_similar_uids - {winner_uid})
+
+            if normalized_lane == "private" and not winner_from_tiebreak_only_pool:
+                row_by_uid = {int(r["uid"]): r for r in sample_rows_all}
+                tiebreak_podium_uids.append(winner_uid)
+                excluded_podium = set(tiebreak_similar_uids) | {winner_uid}
+                used_cks: set[str] = set()
+                used_digests: set[str] = set()
+                r1 = row_by_uid.get(winner_uid)
+                if r1:
+                    if r1.get("coldkey"):
+                        used_cks.add(str(r1["coldkey"]))
+                    if r1.get("image_digest"):
+                        used_digests.add(str(r1["image_digest"]))
+
+                while len(tiebreak_podium_uids) < 3:
+                    rem_elig = [
+                        u
+                        for u in elig
+                        if u not in excluded_podium
+                        and abs(float(scores_by_miner.get(u, 0.0) or 0.0)) > zero_score_eps
+                        and (not row_by_uid.get(u, {}).get("coldkey") or str(row_by_uid[u]["coldkey"]) not in used_cks)
+                        and (not row_by_uid.get(u, {}).get("image_digest") or str(row_by_uid[u]["image_digest"]) not in used_digests)
+                    ]
+                    if not rem_elig:
+                        break
+                    prov_slot_uid = max(
+                        rem_elig,
+                        key=lambda u: (
+                            float(scores_by_miner[u]),
+                            int(cnt_by_miner.get(u, 0)),
+                            -int(u),
+                        ),
+                    )
+                    slot_candidates = (candidate_uids - excluded_podium) | {prov_slot_uid}
+                    slot_similar: set[int] = set()
+                    slot_winner = pick_winner_with_tiebreak(
+                        prov_slot_uid,
+                        uid_to_hk=uid_to_hk,
+                        recent_challenge_scores_by_miner=recent_challenge_scores_by_miner,
+                        historical_challenge_scores_by_miner=historical_challenge_scores_by_miner,
+                        challenge_blocks_by_miner=challenge_blocks_by_miner,
+                        current_window_id=current_window_id,
+                        historical_sample_size=challenge_batch_size,
+                        candidate_uids=slot_candidates,
+                        delta_abs=settings.SCOREVISION_WINDOW_DELTA_ABS,
+                        delta_rel=settings.SCOREVISION_WINDOW_DELTA_REL,
+                        first_commit_block_by_hk=first_commit_block_by_hk_tiebreak,
+                        min_common_challenges=8,
+                        similarity_threshold=similarity_threshold,
+                        out_similar_uids=slot_similar,
+                    )
+                    excluded_podium.update(slot_similar | {slot_winner, prov_slot_uid})
+                    tiebreak_clone_uids.update(slot_similar - {slot_winner})
+                    sr = row_by_uid.get(slot_winner)
+                    sr_ck = str(sr.get("coldkey") or "") if sr else ""
+                    sr_dg = str(sr.get("image_digest") or "") if sr else ""
+                    if (
+                        slot_winner in scores_by_miner
+                        and slot_winner not in tiebreak_only_uids
+                        and (not sr_ck or sr_ck not in used_cks)
+                        and (not sr_dg or sr_dg not in used_digests)
+                    ):
+                        tiebreak_podium_uids.append(slot_winner)
+                        if sr_ck:
+                            used_cks.add(sr_ck)
+                        if sr_dg:
+                            used_digests.add(sr_dg)
         except Exception as e:
             logger.warning(
                 "[window-tiebreak] Element=%s disabled due to error: %s", element_id, e
             )
-    elif normalized_lane == "private" and settings.SCOREVISION_WINDOW_TIEBREAK_ENABLE:
-        logger.info(
-            "[window-tiebreak] Element=%s disabled for private lane", element_id
-        )
 
     logger.info(
         "Element=%s Window=%s | Winner uid=%d (after tiebreak) over last %d blocks",
@@ -883,6 +999,15 @@ async def get_winner_for_element(
         )
         winner_uid = TARGET_UID
         final_score = float(scores_by_miner.get(TARGET_UID, 0.0) or 0.0)
+
+    if tiebreak_clone_uids or tiebreak_podium_uids:
+        rank_by_uid = {uid: idx + 1 for idx, uid in enumerate(tiebreak_podium_uids)}
+        for row in sample_rows_all:
+            ruid = int(row.get("uid", -1))
+            if ruid in tiebreak_clone_uids and ruid not in rank_by_uid:
+                row["tiebreak_clone"] = True
+            if ruid in rank_by_uid:
+                row["tiebreak_rank"] = rank_by_uid[ruid]
 
     CURRENT_WINNER.set(winner_uid)
     VALIDATOR_WINNER_SCORE.set(final_score)

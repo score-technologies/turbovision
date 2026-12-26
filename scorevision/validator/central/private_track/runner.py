@@ -4,7 +4,7 @@ import os
 import random
 from dataclasses import asdict
 from datetime import datetime, timezone
-from json import dumps
+from json import dumps, loads
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, Optional
@@ -153,6 +153,172 @@ def _private_responses_r2_config() -> R2Config:
     )
 
 
+def _private_responses_read_r2_config() -> R2Config:
+    settings = get_settings()
+    bucket = (settings.PRIVATE_RESPONSES_R2_BUCKET or settings.SCOREVISION_BUCKET or "").strip()
+    account_id = (
+        settings.PRIVATE_RESPONSES_R2_ACCOUNT_ID.get_secret_value()
+        or settings.CENTRAL_R2_ACCOUNT_ID.get_secret_value()
+    )
+    access_key_id = (
+        settings.PRIVATE_RESPONSES_R2_READ_ACCESS_KEY_ID.get_secret_value()
+        or settings.PRIVATE_RESPONSES_R2_WRITE_ACCESS_KEY_ID.get_secret_value()
+        or settings.CENTRAL_R2_WRITE_ACCESS_KEY_ID.get_secret_value()
+    )
+    secret_access_key = (
+        settings.PRIVATE_RESPONSES_R2_READ_SECRET_ACCESS_KEY.get_secret_value()
+        or settings.PRIVATE_RESPONSES_R2_WRITE_SECRET_ACCESS_KEY.get_secret_value()
+        or settings.CENTRAL_R2_WRITE_SECRET_ACCESS_KEY.get_secret_value()
+    )
+    return R2Config(
+        bucket=bucket,
+        account_id=account_id,
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
+        concurrency=settings.CENTRAL_R2_CONCURRENCY,
+    )
+
+
+MAX_PRIVATE_RESPONSE_LOOKUPS = 16
+
+
+def _parse_commit_block_from_prefix(prefix: str) -> int:
+    parts = [p for p in prefix.strip("/").split("/") if p]
+    if not parts:
+        return -1
+    try:
+        return int(parts[-1])
+    except ValueError:
+        return -1
+
+
+async def _fetch_private_response_blob(
+    chosen: dict[str, Any],
+    miner: RegisteredMiner,
+) -> dict[str, Any] | None:
+    """Fetch the miner's stored original response blob from private R2."""
+    challenge_id = str(chosen.get("challenge_id") or "").strip()
+    if not challenge_id:
+        return None
+
+    cfg = _private_responses_read_r2_config()
+    if not (cfg.bucket and cfg.account_id and cfg.access_key_id and cfg.secret_access_key):
+        return None
+
+    prefix = (get_settings().PRIVATE_RESPONSES_R2_PREFIX or "private_responses").strip().strip("/")
+    direct_key = str(chosen.get("private_responses_key") or "").strip()
+
+    raw_block = chosen.get("block")
+    block_i: int | None = None
+    if raw_block is not None:
+        try:
+            block_i = int(raw_block)
+        except (TypeError, ValueError):
+            block_i = None
+
+    lookups = 0
+
+    async def _try_get(client, key: str) -> dict[str, Any] | None:
+        nonlocal lookups
+        if lookups >= MAX_PRIVATE_RESPONSE_LOOKUPS:
+            return None
+        lookups += 1
+        try:
+            resp = await client.get_object(Bucket=cfg.bucket, Key=key)
+            body = await resp["Body"].read()
+            data = loads(body.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("challenge_id") or "") != challenge_id:
+            return None
+        if str(data.get("miner_hotkey") or "") != miner.hotkey:
+            return None
+        return data
+
+    try:
+        async with create_s3_client(
+            cfg, error_message="Private R2 is not configured"
+        ) as client:
+            if direct_key:
+                blob = await _try_get(client, direct_key)
+                if blob is not None:
+                    return blob
+
+            if block_i is None:
+                return None
+
+            element_prefixes: list[str] = []
+            raw_element = str(chosen.get("element_id") or "").strip()
+            if raw_element:
+                safe_element = raw_element.replace("/", "_")
+                element_prefixes.append(f"{prefix}/{safe_element}/")
+            else:
+                listed = await client.list_objects_v2(
+                    Bucket=cfg.bucket,
+                    Prefix=f"{prefix}/",
+                    Delimiter="/",
+                    MaxKeys=32,
+                )
+                for cp in listed.get("CommonPrefixes") or []:
+                    cp_prefix = str(cp.get("Prefix") or "")
+                    if cp_prefix:
+                        element_prefixes.append(cp_prefix)
+
+            current_commit_str = f"{max(0, int(miner.commit_block)):09d}"
+            filename = f"responses/{block_i:09d}-{challenge_id}.json"
+
+            # Fast O(1) path: current commit_block under each candidate element prefix.
+            for elem_prefix in element_prefixes:
+                if lookups >= MAX_PRIVATE_RESPONSE_LOOKUPS:
+                    return None
+                key = f"{elem_prefix}{miner.hotkey}/{current_commit_str}/{filename}"
+                blob = await _try_get(client, key)
+                if blob is not None:
+                    return blob
+
+            # Fallback if the miner upgraded commit_block after the historical shard.
+            for elem_prefix in element_prefixes:
+                if lookups >= MAX_PRIVATE_RESPONSE_LOOKUPS:
+                    return None
+                miner_prefix = f"{elem_prefix}{miner.hotkey}/"
+                listed_commits = await client.list_objects_v2(
+                    Bucket=cfg.bucket,
+                    Prefix=miner_prefix,
+                    Delimiter="/",
+                    MaxKeys=64,
+                )
+                commit_prefixes = [
+                    str(cp.get("Prefix") or "")
+                    for cp in (listed_commits.get("CommonPrefixes") or [])
+                    if cp.get("Prefix")
+                ]
+                commit_prefixes.sort(
+                    key=lambda p: (
+                        0 if _parse_commit_block_from_prefix(p) <= block_i else 1,
+                        -_parse_commit_block_from_prefix(p),
+                    )
+                )
+                for commit_prefix in commit_prefixes:
+                    if lookups >= MAX_PRIVATE_RESPONSE_LOOKUPS:
+                        return None
+                    if commit_prefix.rstrip("/").endswith(f"/{current_commit_str}"):
+                        continue
+                    blob = await _try_get(client, f"{commit_prefix}{filename}")
+                    if blob is not None:
+                        return blob
+    except Exception as exc:
+        logger.warning(
+            "%sFailed to fetch private response blob for miner=%s challenge=%s: %s",
+            LOG_PREFIX,
+            miner.hotkey,
+            challenge_id,
+            exc,
+        )
+    return None
+
+
 async def _upload_to_private_r2(
     key: str,
     payload: dict,
@@ -214,8 +380,9 @@ async def _upload_private_response_blob(
     challenge: Challenge,
     block: int,
     response_predictions: list[dict] | None,
+    pillar_weights: dict[str, float] | None = None,
 ) -> str | None:
-    if not response_predictions:
+    if response_predictions is None:
         return None
 
     prefix = (get_settings().PRIVATE_RESPONSES_R2_PREFIX or "private_responses").strip().strip("/")
@@ -224,9 +391,10 @@ async def _upload_private_response_blob(
         f"{prefix}/{safe_element}/{miner.hotkey}/{max(0, int(miner.commit_block)):09d}/"
         f"responses/{block:09d}-{challenge.challenge_id}.json"
     )
-    payload = {
+    payload: dict[str, Any] = {
         "track": "private",
         "element_id": element_id,
+        "groundtruth_type": challenge.groundtruth_type,
         "challenge_id": challenge.challenge_id,
         "video_url": challenge.video_url,
         "frames": [frame.model_dump(mode="json") for frame in (challenge.payload_frames or [])] or None,
@@ -234,6 +402,8 @@ async def _upload_private_response_blob(
         "miner_uid": miner.uid,
         "predictions": response_predictions,
     }
+    if pillar_weights:
+        payload["pillar_weights"] = pillar_weights
     if challenge.image_url:
         payload["image_url"] = challenge.image_url
     trace_id = (
@@ -296,9 +466,10 @@ _PUBLIC_SHARD_FIELDS = {
 
 def _strip_for_public_shard(result: dict) -> dict:
     public_result = {k: v for k, v in result.items() if k in _PUBLIC_SHARD_FIELDS}
-    if result.get("groundtruth_type") == "tcg_grading":
+    gt_type = result.get("groundtruth_type")
+    if gt_type in ("tcg_grading", "cricket_delivery"):
         public_result["element_id"] = result.get("element_id")
-        public_result["groundtruth_type"] = "tcg_grading"
+        public_result["groundtruth_type"] = gt_type
     return public_result
 
 
@@ -823,6 +994,7 @@ async def _run_challenge_for_element(
                 challenge=challenge,
                 block=block,
                 response_predictions=response_predictions,
+                pillar_weights=pillar_weights,
             )
             result["private_responses_key"] = private_responses_key
             if benchmark_result is not None:
@@ -1066,6 +1238,71 @@ async def challenge_loop(path_manifest: Path | None = None) -> None:
     logger.info("%sShutting down gracefully...", LOG_PREFIX)
 
 
+def _build_pending_spotcheck(
+    chosen: dict[str, Any],
+    miner: RegisteredMiner,
+    coldkey: str,
+    response_blob: dict[str, Any] | None = None,
+    image_identity: tuple[str, str, str] | None = None,
+) -> PendingSpotcheck:
+    blob = response_blob if isinstance(response_blob, dict) else {}
+    if image_identity is not None:
+        image_repo, image_tag, image_digest = image_identity
+    else:
+        image_repo = chosen.get("image_repo") or miner.image_repo
+        image_tag = chosen.get("image_tag") or miner.image_tag
+        image_digest = chosen.get("image_digest", "")
+    scoring_version = chosen.get("scoring_version", 0)
+
+    groundtruth_type = str(
+        chosen.get("groundtruth_type") or blob.get("groundtruth_type") or ""
+    ).strip()
+    if not groundtruth_type and (chosen.get("image_url") or blob.get("image_url")):
+        groundtruth_type = "tcg_grading"
+
+    if groundtruth_type == "tcg_grading":
+        challenge_url = str(
+            chosen.get("image_url")
+            or chosen.get("video_url")
+            or blob.get("image_url")
+            or blob.get("video_url")
+            or ""
+        )
+    else:
+        challenge_url = str(
+            chosen.get("video_url")
+            or chosen.get("image_url")
+            or blob.get("video_url")
+            or blob.get("image_url")
+            or ""
+        )
+
+    pillar_weights = chosen.get("pillar_weights")
+    if pillar_weights is None and isinstance(blob.get("pillar_weights"), dict):
+        pillar_weights = blob["pillar_weights"]
+
+    original_predictions = chosen.get("original_predictions")
+    if original_predictions is None and "predictions" in blob:
+        original_predictions = blob.get("predictions")
+
+    return PendingSpotcheck(
+        datetime_spotcheck=datetime.now(timezone.utc),
+        miner_hotkey=miner.hotkey,
+        miner_coldkey=coldkey,
+        miner_username=image_repo.split("/")[0] if image_repo else "",
+        miner_image_repo=image_repo,
+        miner_image_tag=image_tag,
+        miner_image_digest=image_digest,
+        scoring_version=scoring_version,
+        challenge_id=chosen["challenge_id"],
+        challenge_url=challenge_url,
+        original_score=float(chosen["score"]),
+        groundtruth_type=groundtruth_type,
+        pillar_weights=pillar_weights,
+        original_predictions=original_predictions,
+    )
+
+
 async def spotcheck_loop() -> None:
     settings = get_settings()
     keypair = load_hotkey_keypair(
@@ -1112,21 +1349,13 @@ async def spotcheck_loop() -> None:
             miner = registered_hotkeys[chosen["miner_hotkey"]]
             coldkey = metagraph.coldkeys[miner.uid]
 
-            image_repo, image_tag, image_digest = image_identity
-            scoring_version = chosen.get("scoring_version", 0)
-
-            spotcheck = PendingSpotcheck(
-                datetime_spotcheck=datetime.now(timezone.utc),
-                miner_hotkey=miner.hotkey,
-                miner_coldkey=coldkey,
-                miner_username=image_repo.split("/")[0] if image_repo else "",
-                miner_image_repo=image_repo,
-                miner_image_tag=image_tag,
-                miner_image_digest=image_digest,
-                scoring_version=scoring_version,
-                challenge_id=chosen["challenge_id"],
-                challenge_url=chosen.get("video_url", ""),
-                original_score=float(chosen["score"]),
+            response_blob = await _fetch_private_response_blob(chosen, miner)
+            spotcheck = _build_pending_spotcheck(
+                chosen,
+                miner,
+                coldkey,
+                response_blob=response_blob,
+                image_identity=image_identity,
             )
 
             await _push_pending_spotcheck(spotcheck, keypair)

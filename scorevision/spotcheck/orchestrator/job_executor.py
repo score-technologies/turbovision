@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+
 from kubernetes import client as k8s
 from kubernetes.client.exceptions import ApiException
 
@@ -28,9 +29,11 @@ def wait_for_miner_ready(
     spotcheck_id: str,
     namespace: str,
     timeout_s: int = 600,
+    unschedulable_grace_s: int = 120,
 ) -> bool:
     deadline = time.monotonic() + timeout_s
     last_phase = None
+    unschedulable_since: float | None = None
     selector = f"spotcheck-id={spotcheck_id},role=miner"
     while time.monotonic() < deadline:
         try:
@@ -40,13 +43,37 @@ def wait_for_miner_ready(
                 logger.info("Miner pod phase: %s (%ds elapsed)", phase, elapsed)
                 last_phase = phase
 
+            if phase in ("ErrImagePull", "ImagePullBackOff"):
+                logger.warning("Miner pod hit %s — failing readiness early", phase)
+                return False
+
             pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
+            any_unschedulable = False
             for pod in pods.items:
                 if pod.status.phase == "Running":
                     statuses = pod.status.container_statuses or []
                     if statuses and statuses[0].ready:
                         logger.info("Miner pod %s is ready", pod.metadata.name)
                         return True
+                for cond in getattr(pod.status, "conditions", None) or []:
+                    if (
+                        getattr(cond, "type", "") == "PodScheduled"
+                        and getattr(cond, "reason", "") == "Unschedulable"
+                    ):
+                        any_unschedulable = True
+
+            if any_unschedulable:
+                now = time.monotonic()
+                if unschedulable_since is None:
+                    unschedulable_since = now
+                elif now - unschedulable_since >= unschedulable_grace_s:
+                    logger.warning(
+                        "Miner pod remained Unschedulable for %ds — aborting readiness wait",
+                        unschedulable_grace_s,
+                    )
+                    return False
+            else:
+                unschedulable_since = None
         except ApiException as exc:
             if exc.status >= 500:
                 logger.warning("Transient API error checking miner readiness: %s", exc.reason)
@@ -58,7 +85,9 @@ def wait_for_miner_ready(
 
 
 def _get_miner_pod_phase(
-    core_api: k8s.CoreV1Api, selector: str, namespace: str,
+    core_api: k8s.CoreV1Api,
+    selector: str,
+    namespace: str,
 ) -> str | None:
     try:
         pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
@@ -83,20 +112,61 @@ def cleanup_miner(
     miner_job_name: str,
     service_name: str,
     namespace: str,
-) -> None:
+    *,
+    spotcheck_id: str | None = None,
+    wait_for_pod_termination_s: int = 30,
+) -> bool:
+    """Delete the miner Job and Service and return True iff termination is confirmed."""
+    job_deleted = False
     try:
         batch_api.delete_namespaced_job(
-            miner_job_name, namespace, propagation_policy="Background",
+            miner_job_name,
+            namespace,
+            propagation_policy="Foreground",
         )
         logger.info("Deleted miner Job: %s", miner_job_name)
+        job_deleted = True
     except Exception as exc:
-        logger.warning("Failed to delete miner Job %s: %s", miner_job_name, exc)
+        if getattr(exc, "status", None) == 404:
+            job_deleted = True
+        else:
+            logger.warning("Failed to delete miner Job %s: %s", miner_job_name, exc)
+
+    pods_gone = False
+    if spotcheck_id:
+        selector = f"spotcheck-id={spotcheck_id},role=miner"
+        deadline = time.monotonic() + max(0, wait_for_pod_termination_s)
+        while True:
+            try:
+                pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
+                items = getattr(pods, "items", None)
+                if isinstance(items, (list, tuple)) and len(items) == 0:
+                    pods_gone = True
+                    break
+            except Exception as exc:
+                logger.warning(
+                    "Failed to verify miner pod termination for %s: %s",
+                    spotcheck_id,
+                    exc,
+                )
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Miner pods for %s still not confirmed terminated after %ds",
+                    spotcheck_id,
+                    max(0, wait_for_pod_termination_s),
+                )
+                break
+            time.sleep(1)
+    else:
+        pods_gone = job_deleted
 
     try:
         core_api.delete_namespaced_service(service_name, namespace)
         logger.info("Deleted miner Service: %s", service_name)
     except Exception as exc:
         logger.warning("Failed to delete miner Service %s: %s", service_name, exc)
+
+    return job_deleted and pods_gone
 
 
 def submit_job(batch_api: k8s.BatchV1Api, job: k8s.V1Job) -> str:
@@ -122,7 +192,9 @@ def wait_for_completion(
                 transient_failures += 1
                 logger.warning(
                     "Transient API error (%s), retry %d/%d",
-                    exc.reason, transient_failures, MAX_TRANSIENT_RETRIES,
+                    exc.reason,
+                    transient_failures,
+                    MAX_TRANSIENT_RETRIES,
                 )
                 time.sleep(TRANSIENT_BACKOFF_S)
                 continue
@@ -147,7 +219,9 @@ def read_checker_result(
 def cleanup_job(batch_api: k8s.BatchV1Api, job_name: str, namespace: str) -> None:
     try:
         batch_api.delete_namespaced_job(
-            job_name, namespace, propagation_policy="Background",
+            job_name,
+            namespace,
+            propagation_policy="Background",
         )
     except Exception:
         pass
@@ -172,14 +246,18 @@ def delete_gpu_nodes(core_api: k8s.CoreV1Api) -> None:
 
 
 def _read_checker_logs(
-    core_api: k8s.CoreV1Api, spotcheck_id: str, namespace: str,
+    core_api: k8s.CoreV1Api,
+    spotcheck_id: str,
+    namespace: str,
 ) -> str | None:
     selector = f"spotcheck-id={spotcheck_id},role=checker"
     pods = core_api.list_namespaced_pod(namespace, label_selector=selector)
     for pod in pods.items:
         try:
             return core_api.read_namespaced_pod_log(
-                pod.metadata.name, namespace, container="checker",
+                pod.metadata.name,
+                namespace,
+                container="checker",
             )
         except Exception as e:
             logger.warning("Failed to read logs from %s: %s", pod.metadata.name, e)
