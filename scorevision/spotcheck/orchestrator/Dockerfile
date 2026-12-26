@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 RUN pip install --upgrade pip && \
-    pip install httpx pydantic python-dotenv kubernetes bittensor==10.3.0
+    pip install httpx pydantic python-dotenv kubernetes bittensor==10.3.0 aiobotocore==2.13.1
 
 COPY scorevision ./scorevision
 RUN echo "" > scorevision/__init__.py && \
